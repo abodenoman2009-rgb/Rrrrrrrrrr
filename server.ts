@@ -1278,7 +1278,10 @@ async function startServer() {
     }
   });
 
-  // --- Multi-Voice Text-to-Speech Route (Gemini 3.8 Flash Lite TTS) ---
+  // Bounded in-memory cache for repeated short TTS phrases (preserves daily TTS quota)
+  const ttsAudioCache = new Map<string, { audioBase64: string; voiceName: string }>();
+
+  // --- Multi-Voice Text-to-Speech Route (Gemini 3.8 Flash Lite TTS + Flash TTS fallback) ---
   app.post('/api/tts', async (req, res) => {
     try {
       if (!process.env.GEMINI_API_KEY) {
@@ -1302,40 +1305,76 @@ async function startServer() {
       const preset = getVoicePreset(voicePresetId);
       const paceDescriptor =
         speechRate > 1.15 ? 'fast-paced' : speechRate < 0.88 ? 'slow and deliberate' : 'natural pace';
+      const clippedText = text.slice(0, 1200);
 
-      const response = await withGeminiRetry(() =>
-        ttsAi.models.generateContent({
-          model: 'gemini-3.8-flash-lite-tts',
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                {
-                  text: text.slice(0, 1200),
-                  speechMetadata: {
-                    style: `${preset.stylePrompt}, ${speechTone} tone, ${paceDescriptor}`,
+      const cacheKey = `${voicePresetId}|${speechTone}|${paceDescriptor}|${clippedText}`;
+      const cached = ttsAudioCache.get(cacheKey);
+      if (cached) {
+        ttsAudioCache.delete(cacheKey);
+        ttsAudioCache.set(cacheKey, cached);
+        res.json({
+          audioBase64: cached.audioBase64,
+          mimeType: 'audio/wav',
+          voiceName: cached.voiceName,
+          cached: true,
+        });
+        return;
+      }
+
+      const generateTtsWithModel = (model: 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts') =>
+        withGeminiRetry(() =>
+          ttsAi.models.generateContent({
+            model,
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    text: clippedText,
+                    speechMetadata: {
+                      style: `${preset.stylePrompt}, ${speechTone} tone, ${paceDescriptor}`,
+                    },
                   },
-                },
-              ],
-            },
-          ],
-          config: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: {
-                  voiceName: preset.geminiVoiceName,
+                ],
+              },
+            ],
+            config: {
+              responseModalities: ['AUDIO'],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: {
+                    voiceName: preset.geminiVoiceName,
+                  },
                 },
               },
             },
-          },
-        }),
-      );
+          }),
+        );
+
+      let response;
+      try {
+        response = await generateTtsWithModel('gemini-3.8-flash-lite-tts');
+      } catch (primaryErr) {
+        const primaryStatus = getErrorHttpStatus(primaryErr);
+        if (primaryStatus === 429 || primaryStatus === 503) {
+          response = await generateTtsWithModel('gemini-3.8-flash-tts');
+        } else {
+          throw primaryErr;
+        }
+      }
 
       const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
       if (!base64Audio) {
         res.status(502).json({ error: 'TTS model returned empty audio.' });
         return;
+      }
+
+      if (clippedText.length <= 300) {
+        if (ttsAudioCache.size >= 60) {
+          const oldestKey = ttsAudioCache.keys().next().value;
+          if (oldestKey !== undefined) ttsAudioCache.delete(oldestKey);
+        }
+        ttsAudioCache.set(cacheKey, { audioBase64: base64Audio, voiceName: preset.geminiVoiceName });
       }
 
       res.json({
@@ -1344,12 +1383,20 @@ async function startServer() {
         voiceName: preset.geminiVoiceName,
       });
     } catch (error) {
-      console.error('POST /api/tts error:', error);
       const upstreamStatus = getErrorHttpStatus(error);
-      if (upstreamStatus === 503 || upstreamStatus === 429) {
-        res.status(upstreamStatus).json({ error: 'TTS service is temporarily busy.' });
+      if (upstreamStatus === 429) {
+        console.warn('POST /api/tts quota limit reached (429); client will use browser speech synthesis.');
+        res.status(429).json({
+          error: 'تم بلوغ الحد اليومي المجاني لتحويل النص إلى صوت. سيتم استخدام صوت المتصفح مؤقتاً.',
+        });
         return;
       }
+      if (upstreamStatus === 503) {
+        console.warn('POST /api/tts upstream busy (503).');
+        res.status(503).json({ error: 'TTS service is temporarily busy.' });
+        return;
+      }
+      console.error('POST /api/tts error:', error);
       const message = error instanceof Error ? error.message : 'TTS generation failed.';
       res.status(500).json({ error: message });
     }
