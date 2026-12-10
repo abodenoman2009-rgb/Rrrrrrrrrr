@@ -292,7 +292,17 @@ function getErrorHttpStatus(error: unknown): number | undefined {
   return undefined;
 }
 
+function isDailyQuotaError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error ?? '');
+  return (
+    msg.includes('GenerateRequestsPerDay') ||
+    msg.includes('limit: 0') ||
+    msg.includes('Quota exceeded for metric')
+  );
+}
+
 function isTransientGeminiError(error: unknown): boolean {
+  if (isDailyQuotaError(error)) return false;
   const status = getErrorHttpStatus(error);
   if (status === 503 || status === 429 || status === 502 || status === 504) return true;
   const msg = error instanceof Error ? error.message : String(error ?? '');
@@ -304,7 +314,7 @@ function isTransientGeminiError(error: unknown): boolean {
   );
 }
 
-async function withGeminiRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
+async function withGeminiRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T> {
   let lastError: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
@@ -1137,16 +1147,60 @@ async function startServer() {
         { role: 'user', parts: [{ text: message }] },
       ];
 
-      const response = await withGeminiRetry(() =>
-        ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents,
-          config: {
-            systemInstruction,
-            ...(useGoogleSearch ? { tools: [{ googleSearch: {} }] } : {}),
-          },
-        }),
-      );
+      let usedSearchInTurn = useGoogleSearch;
+      let response;
+      try {
+        response = await withGeminiRetry(() =>
+          ai.models.generateContent({
+            model: 'gemini-4-hydrogen',
+            contents,
+            config: {
+              systemInstruction,
+              ...(useGoogleSearch ? { tools: [{ googleSearch: {} }] } : {}),
+            },
+          }),
+        );
+      } catch (primaryErr) {
+        const primaryStatus = getErrorHttpStatus(primaryErr);
+        if (primaryStatus === 429 || primaryStatus === 503) {
+          // Fall back to gemini-3.5-flash-lite when primary model hits quota/capacity limits
+          try {
+            response = await withGeminiRetry(() =>
+              ai.models.generateContent({
+                model: 'gemini-3.5-flash-lite',
+                contents,
+                config: {
+                  systemInstruction,
+                  ...(useGoogleSearch ? { tools: [{ googleSearch: {} }] } : {}),
+                },
+              }),
+            );
+          } catch (fallbackErr) {
+            // If heuristic search grounding hit search quota while user did not force search, retry without grounding tool
+            if (useGoogleSearch && !explicitSearch && getErrorHttpStatus(fallbackErr) === 429) {
+              usedSearchInTurn = false;
+              const fallbackSystemInstruction = buildSystemInstruction({
+                dialectCode,
+                languageCode,
+                speechTone,
+                memories: userMemories,
+                usedSearch: false,
+              });
+              response = await ai.models.generateContent({
+                model: 'gemini-3.5-flash-lite',
+                contents,
+                config: {
+                  systemInstruction: fallbackSystemInstruction,
+                },
+              });
+            } else {
+              throw fallbackErr;
+            }
+          }
+        } else {
+          throw primaryErr;
+        }
+      }
 
       const rawOutput = response.text ?? '';
       const { cleanText, animation, memoryFact } = extractTaggedMetadata(rawOutput);
@@ -1197,19 +1251,28 @@ async function startServer() {
         reply: cleanText,
         animation,
         sources,
-        searchedWeb: useGoogleSearch && sources.length > 0,
+        searchedWeb: usedSearchInTurn && sources.length > 0,
         conversationId: savedConversationId,
         memorySaved: memoryFact,
       });
     } catch (error) {
-      console.error('POST /api/chat error:', error);
       const upstreamStatus = getErrorHttpStatus(error);
-      if (upstreamStatus === 503 || upstreamStatus === 429) {
-        res.status(upstreamStatus).json({
+      if (upstreamStatus === 429) {
+        console.warn('POST /api/chat rate/quota limit reached (429).');
+        res.status(429).json({
+          error:
+            'تم بلوغ الحد اليومي المجاني لطلبات الذكاء الاصطناعي حالياً. يمكنك المحاولة لاحقاً أو اختيار مفتاح API مدفوع من لوحة Settings > Secrets لرفع الحصة.',
+        });
+        return;
+      }
+      if (upstreamStatus === 503) {
+        console.warn('POST /api/chat upstream busy (503).');
+        res.status(503).json({
           error: 'الخدمة مشغولة حالياً بسبب ضغط الطلبات، يرجى المحاولة مرة أخرى بعد لحظات.',
         });
         return;
       }
+      console.error('POST /api/chat error:', error);
       const message = error instanceof Error ? error.message : 'AI request failed.';
       res.status(500).json({ error: message });
     }
