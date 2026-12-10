@@ -20,8 +20,14 @@ export class RobotAudioEngine {
 
   private ensureContext(sampleRate = 24000): AudioContext {
     if (!this.ctx || this.ctx.state === 'closed') {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      this.ctx = new AudioCtx({ sampleRate });
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      try {
+        this.ctx = new AudioCtx({ sampleRate });
+      } catch {
+        this.ctx = new AudioCtx();
+      }
       this.analyser = this.ctx.createAnalyser();
       this.analyser.fftSize = 256;
       this.analyser.smoothingTimeConstant = 0.45;
@@ -89,6 +95,16 @@ export class RobotAudioEngine {
       window.speechSynthesis.cancel();
     }
     this.setSpeaking(false);
+  }
+
+  public dispose() {
+    this.stop();
+    if (this.ctx && this.ctx.state !== 'closed') {
+      void this.ctx.close().catch(() => {});
+    }
+    this.ctx = null;
+    this.analyser = null;
+    this.dataArray = null;
   }
 
   public async playWavBase64(

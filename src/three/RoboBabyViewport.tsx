@@ -25,7 +25,6 @@ export interface RoboBabyViewportHandle {
   resetCamera: () => void;
 }
 
-const _targetPos = new THREE.Vector3();
 const _stateColor = new THREE.Color();
 
 function getStateAuraColor(
@@ -480,7 +479,7 @@ export const RoboBabyViewport = React.forwardRef<RoboBabyViewportHandle, RoboBab
         } else {
           rig.faceParts.leftEyeGroup.position.y = THREE.MathUtils.damp(
             rig.faceParts.leftEyeGroup.position.y,
-            0.05,
+            0.055,
             6,
             delta,
           );
@@ -530,6 +529,7 @@ export const RoboBabyViewport = React.forwardRef<RoboBabyViewportHandle, RoboBab
         if (!container || disposed) return;
         const w = container.clientWidth || window.innerWidth;
         const h = container.clientHeight || window.innerHeight;
+        if (w <= 0 || h <= 0) return;
         camera.aspect = w / h;
         camera.updateProjectionMatrix();
         renderer.setSize(w, h);
@@ -551,6 +551,7 @@ export const RoboBabyViewport = React.forwardRef<RoboBabyViewportHandle, RoboBab
         renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
 
         controls.dispose();
+        rig.skeleton.dispose();
         envTexture.dispose();
         contactShadowTex.dispose();
         particleGeo.dispose();
@@ -594,5 +595,3 @@ export const RoboBabyViewport = React.forwardRef<RoboBabyViewportHandle, RoboBab
     );
   },
 );
-
-void _targetPos;

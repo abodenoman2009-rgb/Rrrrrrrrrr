@@ -10,23 +10,36 @@ export const signInWithGoogle = () => signInWithPopup(auth, googleAuthProvider);
 export const logOut = () => signOut(auth);
 
 export async function getOptionalIdToken(): Promise<string | null> {
-  await auth.authStateReady();
-  const user = auth.currentUser;
-  if (!user) return null;
-  return user.getIdToken();
+  try {
+    await auth.authStateReady();
+    const user = auth.currentUser;
+    if (!user) return null;
+    return await user.getIdToken();
+  } catch {
+    return null;
+  }
 }
 
-export async function authFetch(input: string, init: RequestInit = {}): Promise<Response> {
-  await auth.authStateReady();
-  const user = auth.currentUser;
-  if (!user) {
-    throw new Error('User must be signed in.');
-  }
-  const token = await user.getIdToken();
+/**
+ * Authenticated fetch supporting both PostgreSQL HttpOnly session cookies
+ * and Firebase Bearer ID tokens.
+ */
+export async function apiFetch(input: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers);
-  headers.set('Authorization', `Bearer ${token}`);
+  const token = await getOptionalIdToken();
+  if (token && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
   if (typeof init.body === 'string' && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  return fetch(input, { ...init, headers });
+  return fetch(input, {
+    ...init,
+    credentials: 'include',
+    headers,
+  });
+}
+
+export async function authFetch(input: string, init: RequestInit = {}): Promise<Response> {
+  return apiFetch(input, init);
 }

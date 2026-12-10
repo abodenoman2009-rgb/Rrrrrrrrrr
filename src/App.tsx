@@ -22,21 +22,27 @@ import {
 } from 'lucide-react';
 import { onAuthStateChanged } from 'firebase/auth';
 import {
+  apiFetch,
   auth,
   authFetch,
-  getOptionalIdToken,
   logOut,
   signInWithGoogle,
 } from './lib/firebase.ts';
 import {
   DEFAULT_PREFERENCES,
+  type AuthUserSummary,
   type ChatMessageItem,
+  type ContactItem,
   type ConversationSummary,
+  type LocalMigrationResult,
+  type NotificationItem,
   type RobotAnimationState,
   type RobotAppearance,
   type SearchSource,
+  type UserActivityItem,
   type UserMemoryItem,
   type UserPreferences,
+  type UserProfileData,
   type VoicePresetId,
 } from './shared/types.ts';
 import {
@@ -44,7 +50,7 @@ import {
   type RoboBabyViewportHandle,
 } from './three/RoboBabyViewport.tsx';
 import { parseUtteranceIntent } from './utils/commandParser.ts';
-import { getDialectDefinition, getVoicePreset } from './utils/voiceCatalog.ts';
+import { getDialectDefinition, getVoicePreset, LANGUAGES } from './utils/voiceCatalog.ts';
 import { RobotAudioEngine } from './utils/audioEngine.ts';
 import { LiveVoiceClient } from './utils/liveVoiceClient.ts';
 import { VoiceDialectDrawer } from './components/VoiceDialectDrawer.tsx';
@@ -55,8 +61,20 @@ import { PWAInstallButton } from './components/PWAInstallButton.tsx';
 import { OfflineIndicator } from './components/OfflineIndicator.tsx';
 import { useOnlineStatus } from './hooks/useOnlineStatus.ts';
 
+function isSafeHttpUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
 const LOCAL_PREFS_KEY = 'robo_baby_prefs_v1';
+const LOCAL_PREFS_DIRTY_KEY = 'robo_baby_prefs_dirty_v1';
 const LOCAL_CONVS_KEY = 'robo_baby_convs_v1';
+const LOCAL_MEMS_KEY = 'robo_baby_memories_v1';
+const LOCAL_BACKUP_KEY = 'robo_baby_backup_pre_migration_v1';
 
 const MOTION_BUTTONS: Array<{ id: RobotAnimationState; label: string }> = [
   { id: 'waving', label: 'لوّح' },
@@ -91,11 +109,8 @@ export default function App() {
     return DEFAULT_PREFERENCES;
   });
 
-  const [user, setUser] = useState<{
-    uid: string;
-    email: string;
-    displayName: string | null;
-  } | null>(null);
+  const [user, setUser] = useState<AuthUserSummary | null>(null);
+  const [profile, setProfile] = useState<UserProfileData | null>(null);
 
   const [conversations, setConversations] = useState<ConversationSummary[]>(() => {
     try {
@@ -106,7 +121,19 @@ export default function App() {
     }
     return [];
   });
-  const [memories, setMemories] = useState<UserMemoryItem[]>([]);
+  const [hasMoreConversations, setHasMoreConversations] = useState(false);
+  const [memories, setMemories] = useState<UserMemoryItem[]>(() => {
+    try {
+      const saved = localStorage.getItem(LOCAL_MEMS_KEY);
+      if (saved) return JSON.parse(saved);
+    } catch {
+      // Ignore
+    }
+    return [];
+  });
+  const [contacts, setContacts] = useState<ContactItem[]>([]);
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [activities, setActivities] = useState<UserActivityItem[]>([]);
   const [activeConversationId, setActiveConversationId] = useState<number | null>(null);
   const [messages, setMessages] = useState<ChatMessageItem[]>([]);
 
@@ -164,76 +191,176 @@ export default function App() {
 
     return () => {
       liveClientRef.current?.disconnect();
-      engine.stop();
+      engine.dispose();
     };
   }, []);
 
-  // Save preferences locally whenever updated
+  const userRef = useRef(user);
+  userRef.current = user;
+  const migrationRunningRef = useRef(false);
+
+  // Save guest state locally only when unauthenticated (PostgreSQL is sole source of truth when signed in)
   useEffect(() => {
+    if (user) return;
     try {
       localStorage.setItem(LOCAL_PREFS_KEY, JSON.stringify(preferences));
     } catch {
       // Ignore quota errors
     }
-  }, [preferences]);
+  }, [preferences, user]);
 
   useEffect(() => {
+    if (user) return;
     try {
       localStorage.setItem(LOCAL_CONVS_KEY, JSON.stringify(conversations.slice(0, 20)));
     } catch {
       // Ignore
     }
-  }, [conversations]);
+  }, [conversations, user]);
 
-  // Firebase Auth listener -> hydrate PostgreSQL user profile, preferences, conversations, memories
+  useEffect(() => {
+    if (user) return;
+    try {
+      localStorage.setItem(LOCAL_MEMS_KEY, JSON.stringify(memories.slice(0, 30)));
+    } catch {
+      // Ignore
+    }
+  }, [memories, user]);
+
+  const hydrateFromPostgres = useCallback(async () => {
+    try {
+      const sessionRes = await apiFetch('/api/auth/session');
+      if (!sessionRes.ok) {
+        return false;
+      }
+      const sessionData = await sessionRes.json();
+      if (!sessionData?.authenticated) {
+        setUser(null);
+        setProfile(null);
+        return false;
+      }
+
+      const res = await apiFetch('/api/me?convLimit=20&convOffset=0');
+      if (!res.ok) {
+        if (res.status === 401) {
+          setUser(null);
+          setProfile(null);
+        }
+        return false;
+      }
+      const data = await res.json();
+      if (data.user) setUser(data.user);
+      if (data.profile) setProfile(data.profile);
+      if (data.preferences) {
+        setPreferences((prev) => ({ ...prev, ...data.preferences }));
+      }
+      if (Array.isArray(data.conversations)) {
+        setConversations(data.conversations);
+        setHasMoreConversations(data.conversations.length >= 20);
+      }
+      if (Array.isArray(data.memories)) setMemories(data.memories);
+      if (Array.isArray(data.contacts)) setContacts(data.contacts);
+      if (Array.isArray(data.notifications)) setNotifications(data.notifications);
+      if (Array.isArray(data.activities)) setActivities(data.activities);
+      return true;
+    } catch (err) {
+      console.error('Failed to sync PostgreSQL user bundle:', err);
+      return false;
+    }
+  }, []);
+
+  const migrateLocalDataIfNeeded = useCallback(async () => {
+    if (migrationRunningRef.current) return;
+    try {
+      const rawConvs = localStorage.getItem(LOCAL_CONVS_KEY);
+      const rawMems = localStorage.getItem(LOCAL_MEMS_KEY);
+      const rawPrefs = localStorage.getItem(LOCAL_PREFS_KEY);
+      const prefsDirty = localStorage.getItem(LOCAL_PREFS_DIRTY_KEY) === '1';
+
+      const parsedConvs: ConversationSummary[] = rawConvs ? JSON.parse(rawConvs) : [];
+      const parsedMems: UserMemoryItem[] = rawMems ? JSON.parse(rawMems) : [];
+      const parsedPrefs = prefsDirty && rawPrefs ? JSON.parse(rawPrefs) : undefined;
+
+      if (parsedConvs.length === 0 && parsedMems.length === 0 && !parsedPrefs) {
+        return;
+      }
+
+      migrationRunningRef.current = true;
+      // Preserve pre-migration backup snapshot before sending to PostgreSQL
+      localStorage.setItem(
+        LOCAL_BACKUP_KEY,
+        JSON.stringify({
+          backedUpAt: new Date().toISOString(),
+          conversations: parsedConvs,
+          memories: parsedMems,
+          preferences: parsedPrefs,
+        }),
+      );
+
+      const res = await apiFetch('/api/migrate-local', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...(parsedPrefs ? { preferences: parsedPrefs } : {}),
+          conversations: parsedConvs.map((c) => ({
+            title: c.title,
+            dialect: c.dialect,
+            createdAt: c.createdAt,
+            messages: c.messages ?? [],
+          })),
+          memories: parsedMems.map((m) => m.fact),
+        }),
+      });
+
+      if (res.ok) {
+        const result = (await res.json()) as LocalMigrationResult;
+        if (result.ok) {
+          localStorage.removeItem(LOCAL_CONVS_KEY);
+          localStorage.removeItem(LOCAL_MEMS_KEY);
+          localStorage.removeItem(LOCAL_PREFS_DIRTY_KEY);
+        }
+      }
+    } catch (err) {
+      console.error('Local data migration error:', err);
+    } finally {
+      migrationRunningRef.current = false;
+    }
+  }, []);
+
+  // Restore PostgreSQL cookie session on initial load & subscribe to Firebase Google Auth
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       if (!fbUser) {
-        setUser(null);
+        // Check PostgreSQL cookie session without triggering unauthenticated 401
+        await hydrateFromPostgres();
         return;
       }
-      setUser({
-        uid: fbUser.uid,
-        email: fbUser.email ?? '',
-        displayName: fbUser.displayName,
-      });
-      try {
-        const res = await authFetch('/api/me');
-        if (res.ok) {
-          const data = await res.json();
-          if (data.preferences) {
-            setPreferences((prev) => ({ ...prev, ...data.preferences }));
-          }
-          if (Array.isArray(data.conversations)) {
-            setConversations(data.conversations);
-          }
-          if (Array.isArray(data.memories)) {
-            setMemories(data.memories);
-          }
-        }
-      } catch (err) {
-        console.error('Failed to sync PostgreSQL user profile:', err);
-      }
+      await migrateLocalDataIfNeeded();
+      await hydrateFromPostgres();
     });
     return () => unsub();
-  }, []);
+  }, [hydrateFromPostgres, migrateLocalDataIfNeeded]);
 
   const updatePreferences = useCallback(async (patch: Partial<UserPreferences>) => {
     setPreferences((prev) => ({ ...prev, ...patch }));
-    const token = await getOptionalIdToken();
-    if (token) {
+    if (!userRef.current) {
       try {
-        await fetch('/api/preferences', {
-          method: 'PATCH',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify(patch),
-        });
-      } catch (err) {
-        console.error('Failed to persist preference update:', err);
+        localStorage.setItem(LOCAL_PREFS_DIRTY_KEY, '1');
+      } catch {
+        // Ignore
       }
+      return;
+    }
+    try {
+      const res = await apiFetch('/api/preferences', {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        setErrorBanner(err.error || 'تعذر حفظ الإعدادات في قاعدة البيانات.');
+      }
+    } catch (err) {
+      console.error('Failed to persist preference update:', err);
     }
   }, []);
 
@@ -353,17 +480,13 @@ export default function App() {
         return;
       }
 
+      if (isThinking) return;
       setIsThinking(true);
       setAnimationState('thinking');
 
       try {
-        const token = await getOptionalIdToken();
-        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (token) headers.Authorization = `Bearer ${token}`;
-
-        const res = await fetch('/api/chat', {
+        const res = await apiFetch('/api/chat', {
           method: 'POST',
-          headers,
           body: JSON.stringify({
             message: text,
             history: messagesRef.current.slice(-10).map((m) => ({
@@ -407,12 +530,12 @@ export default function App() {
         });
 
         // Refresh saved history/memories in background if signed in
-        if (token && prefsRef.current.saveConversations) {
+        if (userRef.current && prefsRef.current.saveConversations) {
           void (async () => {
             try {
               const [cRes, mRes] = await Promise.all([
-                fetch('/api/conversations', { headers: { Authorization: `Bearer ${token}` } }),
-                fetch('/api/memories', { headers: { Authorization: `Bearer ${token}` } }),
+                apiFetch('/api/conversations?limit=20&offset=0'),
+                apiFetch('/api/memories'),
               ]);
               if (cRes.ok) {
                 const cd = await cRes.json();
@@ -437,7 +560,7 @@ export default function App() {
         setIsThinking(false);
       }
     },
-    [appendMessage, searchEnabled, speakText, stopSpeaking, updatePreferences],
+    [appendMessage, isThinking, searchEnabled, speakText, stopSpeaking, updatePreferences],
   );
 
   // Stop any voice capture
@@ -559,7 +682,11 @@ export default function App() {
           start: () => void;
         };
         const dialect = getDialectDefinition(preferences.dialectCode);
-        recognition.lang = dialect.speechRecognitionLang;
+        const langEntry = LANGUAGES.find((l) => l.code === preferences.languageCode);
+        recognition.lang =
+          preferences.dialectCode !== 'auto'
+            ? dialect.speechRecognitionLang
+            : langEntry?.stt ?? dialect.speechRecognitionLang;
         recognition.interimResults = false;
         recognition.continuous = false;
         recognitionRef.current = recognition;
@@ -624,6 +751,9 @@ export default function App() {
               languageHint: preferences.languageCode,
             }),
           });
+          if (!res.ok) {
+            throw new Error('Transcription failed');
+          }
           const data = await res.json();
           if (data.transcript) {
             await handleSendUtterance(data.transcript);
@@ -664,15 +794,173 @@ export default function App() {
   };
 
   const handleExportGLB = async () => {
-    const buf = await viewportRef.current?.exportGLB();
-    if (!buf) return;
-    const blob = new Blob([buf], { type: 'model/gltf-binary' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'robo-baby-ai.glb';
-    a.click();
-    URL.revokeObjectURL(url);
+    try {
+      const buf = await viewportRef.current?.exportGLB();
+      if (!buf) return;
+      const blob = new Blob([buf], { type: 'model/gltf-binary' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'robo-baby-ai.glb';
+      a.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {
+      setErrorBanner('تعذر تصدير نموذج GLB ثلاثي الأبعاد.');
+    }
+  };
+
+  const handleSignInGoogle = async () => {
+    setErrorBanner(null);
+    try {
+      await signInWithGoogle();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.includes('popup-closed-by-user')) return;
+      setErrorBanner('تعذر تسجيل الدخول عبر Google. تأكد من السماح بالنوافذ المنبثقة وحاول مجدداً.');
+    }
+  };
+
+  const handleEmailLogin = async (email: string, password: string) => {
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return { ok: false, error: data.error || 'تعذر تسجيل الدخول.' };
+      }
+      await migrateLocalDataIfNeeded();
+      await hydrateFromPostgres();
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'تعذر الاتصال بالخادم.' };
+    }
+  };
+
+  const handleEmailRegister = async (email: string, password: string, displayName: string) => {
+    try {
+      const res = await fetch('/api/auth/register', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password, displayName }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return { ok: false, error: data.error || 'تعذر إنشاء الحساب.' };
+      }
+      await migrateLocalDataIfNeeded();
+      await hydrateFromPostgres();
+      return { ok: true, recoveryCode: data.recoveryCode as string | undefined };
+    } catch {
+      return { ok: false, error: 'تعذر الاتصال بالخادم.' };
+    }
+  };
+
+  const handleForgotPassword = async (email: string, recoveryCode: string) => {
+    try {
+      const res = await fetch('/api/auth/forgot-password', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, recoveryCode }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return { ok: false, error: data.error || 'تعذر التحقق من رمز الاستعادة.' };
+      }
+      return { ok: true, resetToken: data.resetToken as string };
+    } catch {
+      return { ok: false, error: 'تعذر الاتصال بالخادم.' };
+    }
+  };
+
+  const handleResetPassword = async (resetToken: string, newPassword: string) => {
+    try {
+      const res = await fetch('/api/auth/reset-password', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ resetToken, newPassword }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return { ok: false, error: data.error || 'تعذر إعادة تعيين كلمة المرور.' };
+      }
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'تعذر الاتصال بالخادم.' };
+    }
+  };
+
+  const handleChangePassword = async (currentPassword: string, newPassword: string) => {
+    try {
+      const res = await apiFetch('/api/auth/change-password', {
+        method: 'POST',
+        body: JSON.stringify({ currentPassword, newPassword }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return { ok: false, error: data.error || 'تعذر تحديث كلمة المرور.' };
+      await hydrateFromPostgres();
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'تعذر الاتصال بالخادم.' };
+    }
+  };
+
+  const handleRotateRecoveryCode = async () => {
+    try {
+      const res = await apiFetch('/api/auth/recovery-code', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return { ok: false, error: data.error || 'تعذر تجديد رمز الاستعادة.' };
+      await hydrateFromPostgres();
+      return { ok: true, recoveryCode: data.recoveryCode as string };
+    } catch {
+      return { ok: false, error: 'تعذر الاتصال بالخادم.' };
+    }
+  };
+
+  const handleUpdateProfile = async (patch: {
+    fullName: string;
+    bio: string;
+    timezone: string;
+  }) => {
+    try {
+      const res = await apiFetch('/api/profile', {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return { ok: false, error: data.error || 'تعذر حفظ الملف الشخصي.' };
+      if (data.profile) setProfile(data.profile);
+      await hydrateFromPostgres();
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'تعذر الاتصال بالخادم.' };
+    }
+  };
+
+  const handleSignOut = async () => {
+    try {
+      await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' });
+      if (auth.currentUser) {
+        await logOut();
+      }
+      setUser(null);
+      setProfile(null);
+      setContacts([]);
+      setNotifications([]);
+      setActivities([]);
+      setConversations([]);
+      setMemories([]);
+      setMessages([]);
+      setActiveConversationId(null);
+    } catch {
+      setErrorBanner('تعذر تسجيل الخروج حالياً.');
+    }
   };
 
   const handlePreviewVoice = (presetId: VoicePresetId) => {
@@ -719,8 +1007,8 @@ export default function App() {
       {/* Offline Connectivity Banner */}
       <OfflineIndicator />
 
-      {/* Top Navigation Bar (Strict 3-Zone Contract) */}
-      <header className="relative z-20 flex items-center justify-between gap-6 border-b border-slate-800/70 bg-[#070b14]/88 px-4 sm:px-6 py-3">
+      {/* Top Navigation Bar (Strict 3-Zone Contract, wraps nav row cleanly on mobile) */}
+      <header className="relative z-20 flex flex-wrap md:flex-nowrap items-center justify-between gap-x-4 gap-y-2 border-b border-slate-800/70 bg-[#070b14]/88 px-3 sm:px-6 py-2.5 sm:py-3">
         {/* Zone 1: Brand Title */}
         <div className="flex items-center gap-3 shrink-0">
           <span className="font-display text-lg font-bold tracking-tight text-white whitespace-nowrap">
@@ -730,7 +1018,7 @@ export default function App() {
         </div>
 
         {/* Zone 2: Primary Feature Controls */}
-        <nav className="flex items-center gap-2 sm:gap-4 overflow-x-auto text-xs font-medium text-slate-300">
+        <nav className="order-3 md:order-2 w-full md:w-auto flex items-center justify-between md:justify-center gap-1.5 sm:gap-4 overflow-x-auto text-xs font-medium text-slate-300 pt-1 md:pt-0 border-t border-slate-800/60 md:border-t-0">
           <button
             type="button"
             onClick={() => setShowMotionBar((v) => !v)}
@@ -779,7 +1067,7 @@ export default function App() {
         </nav>
 
         {/* Zone 3: Primary Action (PWA Install + Account) */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="order-2 md:order-3 flex items-center gap-2 shrink-0">
           <PWAInstallButton />
           {user ? (
             <button
@@ -793,7 +1081,7 @@ export default function App() {
           ) : (
             <button
               type="button"
-              onClick={() => void signInWithGoogle()}
+              onClick={() => setActiveDrawer('history')}
               className="flex items-center gap-1.5 rounded-lg bg-cyan-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-cyan-400 transition-colors whitespace-nowrap shrink-0"
             >
               <LogIn className="w-3.5 h-3.5" />
@@ -820,14 +1108,14 @@ export default function App() {
         </div>
       )}
 
-      {/* Compact Conversation Transcript Panel (Docked cleanly to corner so center 3D robot & dock stay clear) */}
-      {messages.length > 0 && (
-        <section
-          aria-label="نص المحادثة"
-          className={`fixed right-4 z-20 w-[calc(100vw-2rem)] sm:w-88 rounded-2xl border border-slate-800 bg-[#0b1120] shadow-xl overflow-hidden transition-all ${
-            showMotionBar ? 'bottom-40 sm:bottom-36' : 'bottom-28 sm:bottom-24'
-          }`}
-        >
+      {/* Bottom Overlay Stack (Transcript cleanly stacked above Dock — zero overlap at any viewport size) */}
+      <div className="pointer-events-none fixed inset-x-0 bottom-3 sm:bottom-4 z-30 flex flex-col items-center gap-2 px-3 sm:px-6">
+        {/* Compact Conversation Transcript Panel */}
+        {messages.length > 0 && (
+          <section
+            aria-label="نص المحادثة"
+            className="pointer-events-auto self-stretch sm:self-end w-full sm:w-88 rounded-2xl border border-slate-800 bg-[#0b1120] shadow-xl overflow-hidden transition-all"
+          >
           <div className="flex items-center justify-between border-b border-slate-800/80 px-3.5 py-2">
             <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
               <MessageSquare className="w-3.5 h-3.5 text-cyan-400" />
@@ -855,8 +1143,8 @@ export default function App() {
             </div>
           </div>
 
-          {transcriptOpen && (
-            <div className="max-h-52 overflow-y-auto p-3 space-y-2.5 text-xs select-text">
+            {transcriptOpen && (
+              <div className="max-h-32 sm:max-h-52 overflow-y-auto p-3 space-y-2.5 text-xs select-text">
               {messages.slice(-10).map((m) => (
                 <div
                   key={m.id}
@@ -890,18 +1178,21 @@ export default function App() {
                     {m.sources && m.sources.length > 0 && (
                       <div className="mt-2 space-y-1 border-t border-cyan-500/20 pt-1.5">
                         <span className="text-[10px] font-semibold text-cyan-300">المصادر:</span>
-                        {m.sources.slice(0, 3).map((src) => (
-                          <a
-                            key={src.uri}
-                            href={src.uri}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="flex items-center gap-1 text-[11px] text-cyan-300 hover:underline truncate"
-                          >
-                            <ExternalLink className="w-2.5 h-2.5 shrink-0" />
-                            <span className="truncate">{src.title}</span>
-                          </a>
-                        ))}
+                        {m.sources
+                          .filter((src) => isSafeHttpUrl(src.uri))
+                          .slice(0, 3)
+                          .map((src) => (
+                            <a
+                              key={src.uri}
+                              href={src.uri}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="flex items-center gap-1 text-[11px] text-cyan-300 hover:underline truncate"
+                            >
+                              <ExternalLink className="w-2.5 h-2.5 shrink-0" />
+                              <span className="truncate">{src.title}</span>
+                            </a>
+                          ))}
                       </div>
                     )}
                   </div>
@@ -909,11 +1200,11 @@ export default function App() {
               ))}
             </div>
           )}
-        </section>
-      )}
+          </section>
+        )}
 
-      {/* Collapsible Unified Bottom Control Dock */}
-      <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-30 w-[min(940px,94vw)] flex flex-col items-center gap-2">
+        {/* Collapsible Unified Bottom Control Dock */}
+        <div className="pointer-events-auto w-full max-w-[940px] flex flex-col items-center gap-2">
         {/* Dock Collapse Toggle */}
         <button
           type="button"
@@ -1082,6 +1373,7 @@ export default function App() {
             </div>
           </div>
         )}
+        </div>
       </div>
 
       {/* Slide-out Feature Drawers */}
@@ -1117,13 +1409,43 @@ export default function App() {
         open={activeDrawer === 'history'}
         onClose={() => setActiveDrawer('none')}
         user={user}
+        profile={profile}
         saveConversations={preferences.saveConversations}
         onToggleSaveConsent={(next) => void updatePreferences({ saveConversations: next })}
-        onSignIn={() => void signInWithGoogle()}
-        onSignOut={() => void logOut()}
+        onSignInGoogle={() => void handleSignInGoogle()}
+        onEmailLogin={handleEmailLogin}
+        onEmailRegister={handleEmailRegister}
+        onForgotPassword={handleForgotPassword}
+        onResetPassword={handleResetPassword}
+        onChangePassword={handleChangePassword}
+        onRotateRecoveryCode={handleRotateRecoveryCode}
+        onUpdateProfile={handleUpdateProfile}
+        onSignOut={() => void handleSignOut()}
         conversations={conversations}
+        hasMoreConversations={hasMoreConversations}
+        onLoadMoreConversations={() => {
+          void (async () => {
+            try {
+              const res = await apiFetch(
+                `/api/conversations?limit=20&offset=${conversations.length}`,
+              );
+              if (res.ok) {
+                const data = await res.json();
+                const nextList = Array.isArray(data.conversations) ? data.conversations : [];
+                setConversations((prev) => [...prev, ...nextList]);
+                setHasMoreConversations(nextList.length >= 20);
+              }
+            } catch {
+              setErrorBanner('تعذر تحميل المزيد من المحادثات.');
+            }
+          })();
+        }}
         memories={memories}
+        contacts={contacts}
+        notifications={notifications}
+        activities={activities}
         onSelectConversation={(conv) => {
+          setErrorBanner(null);
           setActiveConversationId(conv.id);
           setMessages(conv.messages ?? []);
           setTranscriptOpen(true);
@@ -1131,8 +1453,14 @@ export default function App() {
         }}
         onDeleteConversation={(id) => {
           setConversations((prev) => prev.filter((c) => c.id !== id));
+          if (activeConversationId === id) {
+            setActiveConversationId(null);
+            setMessages([]);
+          }
           if (user) {
-            void authFetch(`/api/conversations/${id}`, { method: 'DELETE' });
+            void authFetch(`/api/conversations/${id}`, { method: 'DELETE' }).catch(() => {
+              setErrorBanner('تعذر حذف المحادثة من قاعدة البيانات.');
+            });
           }
         }}
         onClearAllConversations={() => {
@@ -1140,7 +1468,9 @@ export default function App() {
           setMessages([]);
           setActiveConversationId(null);
           if (user) {
-            void authFetch('/api/conversations', { method: 'DELETE' });
+            void authFetch('/api/conversations', { method: 'DELETE' }).catch(() => {
+              setErrorBanner('تعذر مسح المحادثات من قاعدة البيانات.');
+            });
           }
         }}
         onAddMemory={(fact) => {
@@ -1152,27 +1482,70 @@ export default function App() {
             return;
           }
           void (async () => {
-            const res = await authFetch('/api/memories', {
-              method: 'POST',
-              body: JSON.stringify({ fact }),
-            });
-            if (res.ok) {
-              const data = await res.json();
-              if (data.memory) setMemories((prev) => [data.memory, ...prev]);
+            try {
+              const res = await authFetch('/api/memories', {
+                method: 'POST',
+                body: JSON.stringify({ fact }),
+              });
+              if (res.ok) {
+                const data = await res.json();
+                if (data.memory) setMemories((prev) => [data.memory, ...prev]);
+              } else {
+                const err = await res.json().catch(() => ({}));
+                setErrorBanner(err.error || 'تعذر حفظ الذاكرة.');
+              }
+            } catch {
+              setErrorBanner('تعذر حفظ الذاكرة.');
             }
           })();
         }}
         onDeleteMemory={(id) => {
           setMemories((prev) => prev.filter((m) => m.id !== id));
           if (user) {
-            void authFetch(`/api/memories/${id}`, { method: 'DELETE' });
+            void authFetch(`/api/memories/${id}`, { method: 'DELETE' }).catch(() => {
+              setErrorBanner('تعذر حذف الذاكرة.');
+            });
           }
         }}
         onClearAllMemories={() => {
           setMemories([]);
           if (user) {
-            void authFetch('/api/memories', { method: 'DELETE' });
+            void authFetch('/api/memories', { method: 'DELETE' }).catch(() => {
+              setErrorBanner('تعذر مسح الذاكرة.');
+            });
           }
+        }}
+        onAddContact={async (input) => {
+          try {
+            const res = await apiFetch('/api/contacts', {
+              method: 'POST',
+              body: JSON.stringify(input),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              setErrorBanner(data.error || 'تعذر إضافة جهة الاتصال.');
+              return { ok: false, error: data.error };
+            }
+            if (data.contact) setContacts((prev) => [data.contact, ...prev]);
+            return { ok: true };
+          } catch {
+            setErrorBanner('تعذر إضافة جهة الاتصال.');
+            return { ok: false };
+          }
+        }}
+        onDeleteContact={(id) => {
+          setContacts((prev) => prev.filter((c) => c.id !== id));
+          void apiFetch(`/api/contacts/${id}`, { method: 'DELETE' }).catch(() => {
+            setErrorBanner('تعذر حذف جهة الاتصال.');
+          });
+        }}
+        onMarkNotificationRead={(id) => {
+          setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, isRead: true } : n)));
+          void apiFetch(`/api/notifications/${id}/read`, { method: 'PATCH' }).catch(() => {});
+        }}
+        onMarkAllNotificationsRead={() => {
+          setNotifications((prev) => prev.map((n) => ({ ...n, isRead: true })));
+          void apiFetch('/api/notifications/read-all', { method: 'POST' }).catch(() => {});
         }}
       />
     </main>

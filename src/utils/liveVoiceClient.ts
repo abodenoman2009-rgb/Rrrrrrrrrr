@@ -11,6 +11,21 @@ export interface LiveSessionCallbacks {
   onClose?: () => void;
 }
 
+function downsampleTo16k(input: Float32Array, inputRate: number): Float32Array {
+  if (inputRate === 16000 || inputRate <= 0) return input;
+  const ratio = inputRate / 16000;
+  const outLength = Math.max(1, Math.floor(input.length / ratio));
+  const out = new Float32Array(outLength);
+  for (let i = 0; i < outLength; i++) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const nextIdx = Math.min(idx + 1, input.length - 1);
+    out[i] = input[idx] * (1 - frac) + input[nextIdx] * frac;
+  }
+  return out;
+}
+
 function floatTo16BitPcmBase64(float32: Float32Array): string {
   const int16 = new Int16Array(float32.length);
   for (let i = 0; i < float32.length; i++) {
@@ -116,9 +131,19 @@ export class LiveVoiceClient {
     };
 
     ws.onopen = () => {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      const micCtx = new AudioCtx({ sampleRate: 16000 });
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      let micCtx: AudioContext;
+      try {
+        micCtx = new AudioCtx({ sampleRate: 16000 });
+      } catch {
+        micCtx = new AudioCtx();
+      }
       this.micCtx = micCtx;
+      if (micCtx.state === 'suspended') {
+        void micCtx.resume();
+      }
       const source = micCtx.createMediaStreamSource(stream);
       this.sourceNode = source;
       const processor = micCtx.createScriptProcessor(4096, 1, 1);
@@ -126,7 +151,9 @@ export class LiveVoiceClient {
 
       processor.onaudioprocess = (e) => {
         if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-        const pcmBase64 = floatTo16BitPcmBase64(e.inputBuffer.getChannelData(0));
+        const rawSamples = e.inputBuffer.getChannelData(0);
+        const pcm16k = downsampleTo16k(rawSamples, micCtx.sampleRate);
+        const pcmBase64 = floatTo16BitPcmBase64(pcm16k);
         this.ws.send(JSON.stringify({ audio: pcmBase64 }));
       };
 
@@ -146,7 +173,7 @@ export class LiveVoiceClient {
       this.sourceNode = null;
     }
     if (this.micCtx && this.micCtx.state !== 'closed') {
-      void this.micCtx.close();
+      void this.micCtx.close().catch(() => {});
       this.micCtx = null;
     }
     if (this.micStream) {
@@ -154,12 +181,17 @@ export class LiveVoiceClient {
       this.micStream = null;
     }
     if (this.ws) {
+      const prevWs = this.ws;
+      this.ws = null;
+      prevWs.onopen = null;
+      prevWs.onmessage = null;
+      prevWs.onerror = null;
+      prevWs.onclose = null;
       try {
-        this.ws.close();
+        prevWs.close();
       } catch {
         // Ignore
       }
-      this.ws = null;
     }
   }
 }

@@ -95,6 +95,81 @@ export interface UserPreferences {
   robotAppearance: RobotAppearance;
 }
 
+export interface AuthUserSummary {
+  id?: number;
+  uid: string;
+  email: string;
+  displayName: string | null;
+  authProvider?: string;
+}
+
+export interface UserProfileData {
+  fullName: string;
+  avatarUrl: string;
+  bio: string;
+  timezone: string;
+  hasRecoveryCode: boolean;
+  lastLoginAt: string | null;
+}
+
+export interface ContactItem {
+  id: number;
+  name: string;
+  relationship: string;
+  phone: string;
+  email: string;
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface NotificationItem {
+  id: number;
+  type: string;
+  title: string;
+  body: string;
+  isRead: boolean;
+  createdAt: string;
+}
+
+export interface UserActivityItem {
+  id: number;
+  action: string;
+  details: string;
+  ipAddress: string;
+  createdAt: string;
+}
+
+export interface LocalMigrationPayload {
+  preferences?: Partial<UserPreferences>;
+  conversations?: Array<{
+    title: string;
+    dialect?: string;
+    createdAt?: string;
+    messages?: Array<{
+      role: 'user' | 'assistant';
+      content: string;
+      animation?: RobotAnimationState;
+      sources?: SearchSource[];
+      dialectUsed?: string;
+      createdAt?: string;
+    }>;
+  }>;
+  memories?: string[];
+}
+
+export interface LocalMigrationResult {
+  ok: boolean;
+  importedConversations: number;
+  importedMessages: number;
+  importedMemories: number;
+  skippedDuplicates: number;
+  verifiedCounts: {
+    conversations: number;
+    memories: number;
+  };
+}
+
 export const DEFAULT_APPEARANCE: RobotAppearance = {
   primaryColor: '#eef2f7',
   secondaryColor: '#334155',

@@ -6,28 +6,251 @@ import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { GoogleGenAI, Modality, type LiveServerMessage } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
+import { checkDatabaseHealth, closePool } from './src/db/index.ts';
+import {
+  clearSessionCookie,
+  getClientIp,
+  parseSessionCookie,
+  setSessionCookie,
+} from './src/lib/auth-security.ts';
 import { optionalAuth, requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 import {
   addUserMemory,
+  authenticateEmailUser,
+  changeUserPassword,
   clearAllUserConversations,
   clearAllUserMemories,
+  completePasswordReset,
+  createPasswordResetRequest,
+  createUserContact,
+  deleteUserContact,
   deleteUserConversation,
   deleteUserMemory,
   getOrCreateUser,
+  getUserByUid,
+  getUserProfile,
+  listUserActivity,
+  listUserContacts,
   listUserConversations,
   listUserMemories,
+  listUserNotifications,
+  markAllNotificationsRead,
+  markNotificationRead,
+  migrateLocalDataToPostgres,
+  registerEmailUser,
+  revokeSessionByToken,
+  rotateUserRecoveryCode,
   saveConversationExchange,
+  updateUserContact,
   updateUserPreferences,
+  updateUserProfile,
 } from './src/db/repository.ts';
 import {
   DEFAULT_APPEARANCE,
+  type AccessoryStyle,
   type DialectCode,
+  type OutfitStyle,
   type RobotAnimationState,
+  type RobotAppearance,
   type SearchSource,
   type SpeechTone,
+  type UserPreferences,
   type VoicePresetId,
 } from './src/shared/types.ts';
 import { getDialectDefinition, getVoicePreset } from './src/utils/voiceCatalog.ts';
+
+const VALID_VOICE_PRESETS = new Set<VoicePresetId>([
+  'child_boy',
+  'child_girl',
+  'youth',
+  'man',
+  'woman',
+  'formal',
+  'radio',
+]);
+
+const VALID_SPEECH_TONES = new Set<SpeechTone>([
+  'playful',
+  'warm',
+  'neutral',
+  'formal',
+  'energetic',
+]);
+
+const VALID_DIALECTS = new Set<DialectCode>([
+  'auto',
+  'yemeni',
+  'sanaani',
+  'adeni',
+  'taizi',
+  'saudi',
+  'egyptian',
+  'gulf',
+  'levantine',
+  'iraqi',
+  'moroccan',
+  'msa',
+  'english',
+]);
+
+const VALID_OUTFITS = new Set<OutfitStyle>(['classic', 'hoodie', 'space_vest', 'cape']);
+const VALID_ACCESSORIES = new Set<AccessoryStyle>(['antenna', 'beanie', 'headphones', 'crown']);
+const ALLOWED_AUDIO_MIMES = new Set([
+  'audio/webm',
+  'audio/ogg',
+  'audio/mp4',
+  'audio/mpeg',
+  'audio/wav',
+  'audio/x-wav',
+  'audio/aac',
+]);
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+const LANG_CODE_RE = /^(auto|[a-z]{2,8}(?:-[A-Za-z0-9]{2,8})?)$/;
+
+function isSafeHttpUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeVoicePreset(val: unknown): VoicePresetId {
+  return typeof val === 'string' && VALID_VOICE_PRESETS.has(val as VoicePresetId)
+    ? (val as VoicePresetId)
+    : 'child_boy';
+}
+
+function sanitizeSpeechTone(val: unknown): SpeechTone {
+  return typeof val === 'string' && VALID_SPEECH_TONES.has(val as SpeechTone)
+    ? (val as SpeechTone)
+    : 'playful';
+}
+
+function sanitizeDialect(val: unknown): DialectCode {
+  return typeof val === 'string' && VALID_DIALECTS.has(val as DialectCode)
+    ? (val as DialectCode)
+    : 'auto';
+}
+
+function sanitizeLanguageCode(val: unknown): string {
+  return typeof val === 'string' && LANG_CODE_RE.test(val) ? val : 'auto';
+}
+
+function sanitizeAppearance(raw: unknown): RobotAppearance | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  return {
+    primaryColor:
+      typeof obj.primaryColor === 'string' && HEX_COLOR_RE.test(obj.primaryColor)
+        ? obj.primaryColor
+        : DEFAULT_APPEARANCE.primaryColor,
+    secondaryColor:
+      typeof obj.secondaryColor === 'string' && HEX_COLOR_RE.test(obj.secondaryColor)
+        ? obj.secondaryColor
+        : DEFAULT_APPEARANCE.secondaryColor,
+    accentColor:
+      typeof obj.accentColor === 'string' && HEX_COLOR_RE.test(obj.accentColor)
+        ? obj.accentColor
+        : DEFAULT_APPEARANCE.accentColor,
+    eyeColor:
+      typeof obj.eyeColor === 'string' && HEX_COLOR_RE.test(obj.eyeColor)
+        ? obj.eyeColor
+        : DEFAULT_APPEARANCE.eyeColor,
+    outfitStyle:
+      typeof obj.outfitStyle === 'string' && VALID_OUTFITS.has(obj.outfitStyle as OutfitStyle)
+        ? (obj.outfitStyle as OutfitStyle)
+        : DEFAULT_APPEARANCE.outfitStyle,
+    accessoryStyle:
+      typeof obj.accessoryStyle === 'string' &&
+      VALID_ACCESSORIES.has(obj.accessoryStyle as AccessoryStyle)
+        ? (obj.accessoryStyle as AccessoryStyle)
+        : DEFAULT_APPEARANCE.accessoryStyle,
+    ecoMode: typeof obj.ecoMode === 'boolean' ? obj.ecoMode : DEFAULT_APPEARANCE.ecoMode,
+  };
+}
+
+function sanitizePreferencesPatch(raw: unknown): Partial<UserPreferences> {
+  if (!raw || typeof raw !== 'object') return {};
+  const body = raw as Record<string, unknown>;
+  const patch: Partial<UserPreferences> = {};
+
+  if (typeof body.saveConversations === 'boolean') {
+    patch.saveConversations = body.saveConversations;
+  }
+  if (typeof body.voicePreset === 'string' && VALID_VOICE_PRESETS.has(body.voicePreset as VoicePresetId)) {
+    patch.voicePreset = body.voicePreset as VoicePresetId;
+  }
+  if (typeof body.speechRate === 'number' && Number.isFinite(body.speechRate)) {
+    patch.speechRate = Math.max(0.65, Math.min(1.6, body.speechRate));
+  }
+  if (typeof body.speechPitch === 'number' && Number.isFinite(body.speechPitch)) {
+    patch.speechPitch = Math.max(0.65, Math.min(1.5, body.speechPitch));
+  }
+  if (typeof body.speechTone === 'string' && VALID_SPEECH_TONES.has(body.speechTone as SpeechTone)) {
+    patch.speechTone = body.speechTone as SpeechTone;
+  }
+  if (typeof body.languageCode === 'string' && LANG_CODE_RE.test(body.languageCode)) {
+    patch.languageCode = body.languageCode;
+  }
+  if (typeof body.dialectCode === 'string' && VALID_DIALECTS.has(body.dialectCode as DialectCode)) {
+    patch.dialectCode = body.dialectCode as DialectCode;
+  }
+  if (body.robotAppearance !== undefined) {
+    const cleanAppearance = sanitizeAppearance(body.robotAppearance);
+    if (cleanAppearance) patch.robotAppearance = cleanAppearance;
+  }
+  return patch;
+}
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+interface RateBucket {
+  count: number;
+  resetAt: number;
+}
+
+function createRateLimiter(options: {
+  windowMs: number;
+  maxRequests: number;
+  keyPrefix: string;
+  message: string;
+}): express.RequestHandler {
+  const buckets = new Map<string, RateBucket>();
+
+  // Periodic cleanup to avoid unbounded memory growth
+  const timer = setInterval(() => {
+    const now = Date.now();
+    for (const [key, bucket] of buckets.entries()) {
+      if (bucket.resetAt <= now) buckets.delete(key);
+    }
+  }, Math.max(30_000, options.windowMs));
+  timer.unref();
+
+  return (req, res, next) => {
+    const now = Date.now();
+    const ip = getClientIp(req) || 'unknown';
+    const key = `${options.keyPrefix}:${ip}`;
+    const existing = buckets.get(key);
+
+    if (!existing || existing.resetAt <= now) {
+      buckets.set(key, { count: 1, resetAt: now + options.windowMs });
+      next();
+      return;
+    }
+
+    existing.count += 1;
+    if (existing.count > options.maxRequests) {
+      const retryAfterSec = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({ error: options.message });
+      return;
+    }
+
+    next();
+  };
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -217,29 +440,313 @@ function extractTaggedMetadata(rawText: string): {
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'microphone=(self)');
+    next();
+  });
   app.use(express.json({ limit: '12mb' }));
 
-  app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, service: 'robo-baby-ai' });
+  const authRateLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    maxRequests: 25,
+    keyPrefix: 'auth',
+    message: 'تم تجاوز الحد المسموح لمحاولات تسجيل الدخول، يرجى المحاولة بعد قليل.',
   });
 
-  // --- Authenticated User & Preferences Routes ---
+  const apiRateLimiter = createRateLimiter({
+    windowMs: 60 * 1000,
+    maxRequests: 120,
+    keyPrefix: 'api',
+    message: 'طلبات كثيرة خلال وقت قصير، يرجى الانتظار لحظات.',
+  });
+
+  app.use('/api/', apiRateLimiter);
+
+  app.get('/api/health', async (_req, res) => {
+    const dbStatus = await checkDatabaseHealth();
+    res.status(dbStatus.connected ? 200 : 503).json({
+      ok: dbStatus.connected,
+      service: 'robo-baby-ai',
+      database: {
+        connected: dbStatus.connected,
+        latencyMs: dbStatus.latencyMs,
+        mode: dbStatus.mode,
+      },
+    });
+  });
+
+  // --- PostgreSQL Native Authentication & Session Routes ---
+  app.get('/api/auth/session', optionalAuth, (req: AuthRequest, res) => {
+    if (!req.authUser) {
+      res.json({ authenticated: false, user: null });
+      return;
+    }
+    res.json({
+      authenticated: true,
+      user: {
+        id: req.authUser.id,
+        uid: req.authUser.uid,
+        email: req.authUser.email,
+        displayName: req.authUser.displayName,
+        authProvider: req.authUser.authProvider,
+      },
+    });
+  });
+
+  app.post('/api/auth/register', authRateLimiter, async (req, res) => {
+    try {
+      const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      const displayName =
+        typeof req.body?.displayName === 'string' ? req.body.displayName.trim() : '';
+
+      if (!EMAIL_RE.test(email) || email.length > 160) {
+        res.status(400).json({ error: 'يرجى إدخال بريد إلكتروني صحيح.' });
+        return;
+      }
+      if (password.length < 8 || password.length > 128) {
+        res.status(400).json({ error: 'يجب أن تتكون كلمة المرور من 8 أحرف على الأقل.' });
+        return;
+      }
+
+      const result = await registerEmailUser({
+        email,
+        password,
+        displayName,
+        ipAddress: getClientIp(req),
+        userAgent: req.headers['user-agent'] ?? '',
+      });
+
+      if (result.conflict) {
+        res.status(409).json({ error: 'هذا البريد الإلكتروني مسجل مسبقاً.' });
+        return;
+      }
+
+      setSessionCookie(req, res, result.rawSessionToken);
+      res.status(201).json({
+        ok: true,
+        user: {
+          id: result.user.id,
+          uid: result.user.uid,
+          email: result.user.email,
+          displayName: result.user.displayName,
+          authProvider: result.user.authProvider,
+        },
+        recoveryCode: result.recoveryCode,
+      });
+    } catch (error) {
+      console.error('POST /api/auth/register error:', error);
+      res.status(500).json({ error: 'تعذر إنشاء الحساب حالياً.' });
+    }
+  });
+
+  app.post('/api/auth/login', authRateLimiter, async (req, res) => {
+    try {
+      const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+      if (!EMAIL_RE.test(email) || !password) {
+        res.status(400).json({ error: 'يرجى إدخال البريد الإلكتروني وكلمة المرور.' });
+        return;
+      }
+
+      const authResult = await authenticateEmailUser({
+        email,
+        password,
+        ipAddress: getClientIp(req),
+        userAgent: req.headers['user-agent'] ?? '',
+      });
+
+      if (!authResult) {
+        res.status(401).json({ error: 'البريد الإلكتروني أو كلمة المرور غير صحيحة.' });
+        return;
+      }
+
+      setSessionCookie(req, res, authResult.rawSessionToken);
+      res.json({
+        ok: true,
+        user: {
+          id: authResult.user.id,
+          uid: authResult.user.uid,
+          email: authResult.user.email,
+          displayName: authResult.user.displayName,
+          authProvider: authResult.user.authProvider,
+        },
+      });
+    } catch (error) {
+      console.error('POST /api/auth/login error:', error);
+      res.status(500).json({ error: 'تعذر تسجيل الدخول حالياً.' });
+    }
+  });
+
+  app.post('/api/auth/logout', async (req, res) => {
+    try {
+      const cookieToken = parseSessionCookie(req);
+      const authHeader = req.headers.authorization;
+      const bearerToken =
+        authHeader && authHeader.startsWith('Bearer ') && !authHeader.includes('.')
+          ? authHeader.slice('Bearer '.length).trim()
+          : null;
+      const token = cookieToken || bearerToken;
+      if (token) {
+        await revokeSessionByToken(token, {
+          ipAddress: getClientIp(req),
+          userAgent: req.headers['user-agent'] ?? '',
+        });
+      }
+      clearSessionCookie(req, res);
+      res.json({ ok: true });
+    } catch (error) {
+      console.error('POST /api/auth/logout error:', error);
+      clearSessionCookie(req, res);
+      res.json({ ok: true });
+    }
+  });
+
+  app.post('/api/auth/forgot-password', authRateLimiter, async (req, res) => {
+    try {
+      const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+      const recoveryCode =
+        typeof req.body?.recoveryCode === 'string' ? req.body.recoveryCode.trim() : '';
+
+      if (!EMAIL_RE.test(email) || recoveryCode.length < 6) {
+        res.status(400).json({ error: 'يرجى إدخال البريد الإلكتروني ورمز الاستعادة الشخصي.' });
+        return;
+      }
+
+      const issued = await createPasswordResetRequest({
+        email,
+        recoveryCode,
+        ipAddress: getClientIp(req),
+        userAgent: req.headers['user-agent'] ?? '',
+      });
+
+      if (!issued) {
+        res.status(401).json({ error: 'بيانات البريد الإلكتروني أو رمز الاستعادة غير صحيحة.' });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        resetToken: issued.resetToken,
+        expiresAt: issued.expiresAt,
+      });
+    } catch (error) {
+      console.error('POST /api/auth/forgot-password error:', error);
+      res.status(500).json({ error: 'تعذر إنشاء طلب إعادة التعيين.' });
+    }
+  });
+
+  app.post('/api/auth/reset-password', authRateLimiter, async (req, res) => {
+    try {
+      const resetToken =
+        typeof req.body?.resetToken === 'string' ? req.body.resetToken.trim() : '';
+      const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+
+      if (!resetToken || newPassword.length < 8 || newPassword.length > 128) {
+        res.status(400).json({
+          error: 'يرجى إدخال رمز إعادة التعيين وكلمة مرور جديدة لا تقل عن 8 أحرف.',
+        });
+        return;
+      }
+
+      const ok = await completePasswordReset({
+        resetToken,
+        newPassword,
+        ipAddress: getClientIp(req),
+        userAgent: req.headers['user-agent'] ?? '',
+      });
+
+      if (!ok) {
+        res.status(400).json({ error: 'رمز إعادة التعيين غير صالح أو منتهي الصلاحية.' });
+        return;
+      }
+
+      clearSessionCookie(req, res);
+      res.json({ ok: true });
+    } catch (error) {
+      console.error('POST /api/auth/reset-password error:', error);
+      res.status(500).json({ error: 'تعذر إعادة تعيين كلمة المرور.' });
+    }
+  });
+
+  app.post('/api/auth/change-password', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const currentPassword =
+        typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : undefined;
+      const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+      if (newPassword.length < 8 || newPassword.length > 128) {
+        res.status(400).json({ error: 'يجب أن تتكون كلمة المرور الجديدة من 8 أحرف على الأقل.' });
+        return;
+      }
+
+      const result = await changeUserPassword({
+        userId: req.authUser!.id,
+        currentPassword,
+        newPassword,
+        ipAddress: getClientIp(req),
+        userAgent: req.headers['user-agent'] ?? '',
+      });
+
+      if (!result.ok) {
+        res.status(400).json({ error: result.error });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (error) {
+      console.error('POST /api/auth/change-password error:', error);
+      res.status(500).json({ error: 'تعذر تحديث كلمة المرور.' });
+    }
+  });
+
+  app.post('/api/auth/recovery-code', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const recoveryCode = await rotateUserRecoveryCode({
+        userId: req.authUser!.id,
+        ipAddress: getClientIp(req),
+        userAgent: req.headers['user-agent'] ?? '',
+      });
+      res.json({ ok: true, recoveryCode });
+    } catch (error) {
+      console.error('POST /api/auth/recovery-code error:', error);
+      res.status(500).json({ error: 'تعذر توليد رمز الاستعادة.' });
+    }
+  });
+
+  // --- Authenticated User, Profile, Preferences, Contacts, Notifications & Migration Routes ---
   app.get('/api/me', requireAuth, async (req: AuthRequest, res) => {
     try {
-      const uid = req.user!.uid;
-      const email = req.user!.email ?? '';
-      const displayName = (req.user!.name as string | undefined) ?? null;
-      const user = await getOrCreateUser(uid, email, displayName);
-      const [convos, mems] = await Promise.all([
-        listUserConversations(uid),
+      const uid = req.authUser!.uid;
+      const user = await getUserByUid(uid);
+      if (!user) {
+        res.status(404).json({ error: 'User not found.' });
+        return;
+      }
+      const convLimit = Math.max(1, Math.min(50, Number(req.query.convLimit) || 20));
+      const convOffset = Math.max(0, Number(req.query.convOffset) || 0);
+
+      const [profile, convos, mems, contactRows, notifRows, activityRows] = await Promise.all([
+        getUserProfile(user.id),
+        listUserConversations(uid, { limit: convLimit, offset: convOffset }),
         listUserMemories(uid),
+        listUserContacts(user.id),
+        listUserNotifications(user.id),
+        listUserActivity(user.id),
       ]);
+
       res.json({
         user: {
+          id: user.id,
           uid: user.uid,
           email: user.email,
           displayName: user.displayName,
+          authProvider: user.authProvider,
         },
+        profile,
         preferences: {
           saveConversations: user.saveConversations,
           voicePreset: user.voicePreset,
@@ -252,6 +759,9 @@ async function startServer() {
         },
         conversations: convos,
         memories: mems,
+        contacts: contactRows,
+        notifications: notifRows,
+        activities: activityRows,
       });
     } catch (error) {
       console.error('GET /api/me error:', error);
@@ -259,12 +769,42 @@ async function startServer() {
     }
   });
 
+  app.patch('/api/profile', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const patch: { fullName?: string; bio?: string; timezone?: string; avatarUrl?: string } = {};
+      if (typeof req.body?.fullName === 'string') patch.fullName = req.body.fullName.trim();
+      if (typeof req.body?.bio === 'string') patch.bio = req.body.bio.trim();
+      if (typeof req.body?.timezone === 'string') patch.timezone = req.body.timezone.trim();
+      if (typeof req.body?.avatarUrl === 'string') {
+        const url = req.body.avatarUrl.trim();
+        if (url === '' || isSafeHttpUrl(url)) {
+          patch.avatarUrl = url;
+        }
+      }
+      if (Object.keys(patch).length === 0) {
+        res.status(400).json({ error: 'لا توجد حقول صالحة لتحديث الملف الشخصي.' });
+        return;
+      }
+      const profile = await updateUserProfile(req.authUser!.id, patch, {
+        ipAddress: getClientIp(req),
+        userAgent: req.headers['user-agent'] ?? '',
+      });
+      res.json({ ok: true, profile });
+    } catch (error) {
+      console.error('PATCH /api/profile error:', error);
+      res.status(500).json({ error: 'تعذر تحديث الملف الشخصي.' });
+    }
+  });
+
   app.patch('/api/preferences', requireAuth, async (req: AuthRequest, res) => {
     try {
-      const uid = req.user!.uid;
-      const email = req.user!.email ?? '';
-      await getOrCreateUser(uid, email);
-      const updated = await updateUserPreferences(uid, req.body ?? {});
+      const patch = sanitizePreferencesPatch(req.body);
+      if (Object.keys(patch).length === 0) {
+        res.status(400).json({ error: 'No valid preference fields provided.' });
+        return;
+      }
+      const uid = req.authUser!.uid;
+      const updated = await updateUserPreferences(uid, patch);
       res.json({ ok: true, preferences: updated });
     } catch (error) {
       console.error('PATCH /api/preferences error:', error);
@@ -274,8 +814,10 @@ async function startServer() {
 
   app.get('/api/conversations', requireAuth, async (req: AuthRequest, res) => {
     try {
-      const convos = await listUserConversations(req.user!.uid);
-      res.json({ conversations: convos });
+      const limit = Math.max(1, Math.min(50, Number(req.query.limit) || 20));
+      const offset = Math.max(0, Number(req.query.offset) || 0);
+      const convos = await listUserConversations(req.authUser!.uid, { limit, offset });
+      res.json({ conversations: convos, limit, offset });
     } catch (error) {
       console.error('GET /api/conversations error:', error);
       res.status(500).json({ error: 'Failed to load conversation history.' });
@@ -285,11 +827,11 @@ async function startServer() {
   app.delete('/api/conversations/:id', requireAuth, async (req: AuthRequest, res) => {
     try {
       const id = Number(req.params.id);
-      if (!Number.isFinite(id)) {
+      if (!Number.isInteger(id) || id <= 0) {
         res.status(400).json({ error: 'Invalid conversation ID.' });
         return;
       }
-      const deleted = await deleteUserConversation(req.user!.uid, id);
+      const deleted = await deleteUserConversation(req.authUser!.uid, id);
       if (!deleted) {
         res.status(404).json({ error: 'Conversation not found.' });
         return;
@@ -303,7 +845,7 @@ async function startServer() {
 
   app.delete('/api/conversations', requireAuth, async (req: AuthRequest, res) => {
     try {
-      await clearAllUserConversations(req.user!.uid);
+      await clearAllUserConversations(req.authUser!.uid);
       res.json({ ok: true });
     } catch (error) {
       console.error('DELETE /api/conversations error:', error);
@@ -313,8 +855,10 @@ async function startServer() {
 
   app.get('/api/memories', requireAuth, async (req: AuthRequest, res) => {
     try {
-      const mems = await listUserMemories(req.user!.uid);
-      res.json({ memories: mems });
+      const limit = Math.max(1, Math.min(50, Number(req.query.limit) || 30));
+      const offset = Math.max(0, Number(req.query.offset) || 0);
+      const mems = await listUserMemories(req.authUser!.uid, { limit, offset });
+      res.json({ memories: mems, limit, offset });
     } catch (error) {
       console.error('GET /api/memories error:', error);
       res.status(500).json({ error: 'Failed to load memories.' });
@@ -323,8 +867,16 @@ async function startServer() {
 
   app.post('/api/memories', requireAuth, async (req: AuthRequest, res) => {
     try {
-      const fact = typeof req.body?.fact === 'string' ? req.body.fact : '';
-      const created = await addUserMemory(req.user!.uid, req.user!.email ?? '', fact);
+      const fact = typeof req.body?.fact === 'string' ? req.body.fact.trim() : '';
+      if (!fact) {
+        res.status(400).json({ error: 'Memory fact text is required.' });
+        return;
+      }
+      const created = await addUserMemory(req.authUser!.uid, req.authUser!.email ?? '', fact.slice(0, 300));
+      if (!created) {
+        res.status(403).json({ error: 'Memory saving is disabled in your privacy settings.' });
+        return;
+      }
       res.json({ memory: created });
     } catch (error) {
       console.error('POST /api/memories error:', error);
@@ -335,11 +887,11 @@ async function startServer() {
   app.delete('/api/memories/:id', requireAuth, async (req: AuthRequest, res) => {
     try {
       const id = Number(req.params.id);
-      if (!Number.isFinite(id)) {
+      if (!Number.isInteger(id) || id <= 0) {
         res.status(400).json({ error: 'Invalid memory ID.' });
         return;
       }
-      const deleted = await deleteUserMemory(req.user!.uid, id);
+      const deleted = await deleteUserMemory(req.authUser!.uid, id);
       if (!deleted) {
         res.status(404).json({ error: 'Memory not found.' });
         return;
@@ -353,11 +905,164 @@ async function startServer() {
 
   app.delete('/api/memories', requireAuth, async (req: AuthRequest, res) => {
     try {
-      await clearAllUserMemories(req.user!.uid);
+      await clearAllUserMemories(req.authUser!.uid);
       res.json({ ok: true });
     } catch (error) {
       console.error('DELETE /api/memories error:', error);
       res.status(500).json({ error: 'Failed to clear memories.' });
+    }
+  });
+
+  // --- Contacts CRUD Routes ---
+  app.get('/api/contacts', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const limit = Math.max(1, Math.min(50, Number(req.query.limit) || 30));
+      const offset = Math.max(0, Number(req.query.offset) || 0);
+      const list = await listUserContacts(req.authUser!.id, { limit, offset });
+      res.json({ contacts: list });
+    } catch (error) {
+      console.error('GET /api/contacts error:', error);
+      res.status(500).json({ error: 'تعذر تحميل جهات الاتصال.' });
+    }
+  });
+
+  app.post('/api/contacts', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+      if (!name) {
+        res.status(400).json({ error: 'اسم جهة الاتصال مطلوب.' });
+        return;
+      }
+      const created = await createUserContact(req.authUser!.id, {
+        name,
+        relationship: typeof req.body?.relationship === 'string' ? req.body.relationship : '',
+        phone: typeof req.body?.phone === 'string' ? req.body.phone : '',
+        email: typeof req.body?.email === 'string' ? req.body.email : '',
+        notes: typeof req.body?.notes === 'string' ? req.body.notes : '',
+      });
+      res.status(201).json({ contact: created });
+    } catch (error) {
+      console.error('POST /api/contacts error:', error);
+      res.status(500).json({ error: 'تعذر حفظ جهة الاتصال.' });
+    }
+  });
+
+  app.patch('/api/contacts/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'معرف جهة الاتصال غير صالح.' });
+        return;
+      }
+      const updated = await updateUserContact(req.authUser!.id, id, {
+        name: typeof req.body?.name === 'string' ? req.body.name : undefined,
+        relationship: typeof req.body?.relationship === 'string' ? req.body.relationship : undefined,
+        phone: typeof req.body?.phone === 'string' ? req.body.phone : undefined,
+        email: typeof req.body?.email === 'string' ? req.body.email : undefined,
+        notes: typeof req.body?.notes === 'string' ? req.body.notes : undefined,
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'جهة الاتصال غير موجودة.' });
+        return;
+      }
+      res.json({ contact: updated });
+    } catch (error) {
+      console.error('PATCH /api/contacts/:id error:', error);
+      res.status(500).json({ error: 'تعذر تحديث جهة الاتصال.' });
+    }
+  });
+
+  app.delete('/api/contacts/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'معرف جهة الاتصال غير صالح.' });
+        return;
+      }
+      const deleted = await deleteUserContact(req.authUser!.id, id);
+      if (!deleted) {
+        res.status(404).json({ error: 'جهة الاتصال غير موجودة.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (error) {
+      console.error('DELETE /api/contacts/:id error:', error);
+      res.status(500).json({ error: 'تعذر حذف جهة الاتصال.' });
+    }
+  });
+
+  // --- Notifications & Activity Routes ---
+  app.get('/api/notifications', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const limit = Math.max(1, Math.min(50, Number(req.query.limit) || 20));
+      const offset = Math.max(0, Number(req.query.offset) || 0);
+      const list = await listUserNotifications(req.authUser!.id, { limit, offset });
+      res.json({ notifications: list });
+    } catch (error) {
+      console.error('GET /api/notifications error:', error);
+      res.status(500).json({ error: 'تعذر تحميل الإشعارات.' });
+    }
+  });
+
+  app.patch('/api/notifications/:id/read', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'معرف الإشعار غير صالح.' });
+        return;
+      }
+      const ok = await markNotificationRead(req.authUser!.id, id);
+      if (!ok) {
+        res.status(404).json({ error: 'الإشعار غير موجود.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (error) {
+      console.error('PATCH /api/notifications/:id/read error:', error);
+      res.status(500).json({ error: 'تعذر تحديث الإشعار.' });
+    }
+  });
+
+  app.post('/api/notifications/read-all', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      await markAllNotificationsRead(req.authUser!.id);
+      res.json({ ok: true });
+    } catch (error) {
+      console.error('POST /api/notifications/read-all error:', error);
+      res.status(500).json({ error: 'تعذر تحديث الإشعارات.' });
+    }
+  });
+
+  app.get('/api/activity', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const limit = Math.max(1, Math.min(50, Number(req.query.limit) || 25));
+      const offset = Math.max(0, Number(req.query.offset) || 0);
+      const list = await listUserActivity(req.authUser!.id, { limit, offset });
+      res.json({ activities: list });
+    } catch (error) {
+      console.error('GET /api/activity error:', error);
+      res.status(500).json({ error: 'تعذر تحميل سجل النشاط.' });
+    }
+  });
+
+  // --- Idempotent LocalStorage -> PostgreSQL Migration Route ---
+  app.post('/api/migrate-local', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const sanitizedPrefs = req.body?.preferences
+        ? sanitizePreferencesPatch(req.body.preferences)
+        : undefined;
+      const result = await migrateLocalDataToPostgres({
+        userId: req.authUser!.id,
+        payload: {
+          conversations: Array.isArray(req.body?.conversations) ? req.body.conversations : [],
+          memories: Array.isArray(req.body?.memories) ? req.body.memories : [],
+        },
+        sanitizedPrefs,
+      });
+      res.json(result);
+    } catch (error) {
+      console.error('POST /api/migrate-local error:', error);
+      res.status(500).json({ error: 'تعذر نقل البيانات المحلية إلى PostgreSQL.' });
     }
   });
 
@@ -376,18 +1081,21 @@ async function startServer() {
         res.status(400).json({ error: 'Message text is required.' });
         return;
       }
+      if (message.length > 4000) {
+        res.status(400).json({ error: 'Message exceeds maximum length of 4000 characters.' });
+        return;
+      }
 
       const history = Array.isArray(req.body?.history) ? req.body.history.slice(-12) : [];
-      const languageCode = typeof req.body?.languageCode === 'string' ? req.body.languageCode : 'auto';
-      const dialectCode = (typeof req.body?.dialectCode === 'string'
-        ? req.body.dialectCode
-        : 'auto') as DialectCode;
-      const speechTone = (typeof req.body?.speechTone === 'string'
-        ? req.body.speechTone
-        : 'playful') as SpeechTone;
+      const languageCode = sanitizeLanguageCode(req.body?.languageCode);
+      const dialectCode = sanitizeDialect(req.body?.dialectCode);
+      const speechTone = sanitizeSpeechTone(req.body?.speechTone);
       const explicitSearch = Boolean(req.body?.useSearch);
+      const rawConvId = req.body?.conversationId;
       const conversationId =
-        typeof req.body?.conversationId === 'number' ? req.body.conversationId : null;
+        typeof rawConvId === 'number' && Number.isInteger(rawConvId) && rawConvId > 0
+          ? rawConvId
+          : null;
 
       let userMemories: string[] = [];
       if (req.user) {
@@ -412,11 +1120,19 @@ async function startServer() {
         ...history
           .filter(
             (h: unknown): h is { role: string; content: string } =>
-              Boolean(h && typeof h === 'object' && 'content' in h && 'role' in h),
+              Boolean(
+                h &&
+                  typeof h === 'object' &&
+                  'content' in h &&
+                  'role' in h &&
+                  typeof (h as { content: unknown }).content === 'string' &&
+                  ((h as { role: unknown }).role === 'user' ||
+                    (h as { role: unknown }).role === 'assistant'),
+              ),
           )
           .map((h: { role: string; content: string }) => ({
             role: h.role === 'assistant' ? 'model' : 'user',
-            parts: [{ text: String(h.content) }],
+            parts: [{ text: h.content.slice(0, 2000) }],
           })),
         { role: 'user', parts: [{ text: message }] },
       ];
@@ -435,14 +1151,14 @@ async function startServer() {
       const rawOutput = response.text ?? '';
       const { cleanText, animation, memoryFact } = extractTaggedMetadata(rawOutput);
 
-      // Extract real Google Search grounding sources
+      // Extract real Google Search grounding sources (only allow http/https URLs)
       const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
       const seenUris = new Set<string>();
       const sources: SearchSource[] = [];
       for (const chunk of chunks) {
         const uri = chunk.web?.uri;
         const title = chunk.web?.title;
-        if (uri && !seenUris.has(uri)) {
+        if (uri && isSafeHttpUrl(uri) && !seenUris.has(uri)) {
           seenUris.add(uri);
           sources.push({
             uri,
@@ -513,13 +1229,12 @@ async function startServer() {
         return;
       }
 
-      const voicePresetId = (typeof req.body?.voicePreset === 'string'
-        ? req.body.voicePreset
-        : 'child_boy') as VoicePresetId;
-      const speechTone = (typeof req.body?.speechTone === 'string'
-        ? req.body.speechTone
-        : 'playful') as SpeechTone;
-      const speechRate = typeof req.body?.speechRate === 'number' ? req.body.speechRate : 1.0;
+      const voicePresetId = sanitizeVoicePreset(req.body?.voicePreset);
+      const speechTone = sanitizeSpeechTone(req.body?.speechTone);
+      const rawRate = typeof req.body?.speechRate === 'number' && Number.isFinite(req.body.speechRate)
+        ? req.body.speechRate
+        : 1.0;
+      const speechRate = Math.max(0.65, Math.min(1.6, rawRate));
 
       const preset = getVoicePreset(voicePresetId);
       const paceDescriptor =
@@ -586,11 +1301,13 @@ async function startServer() {
       }
 
       const audioBase64 = typeof req.body?.audioBase64 === 'string' ? req.body.audioBase64 : '';
-      const mimeType = typeof req.body?.mimeType === 'string' ? req.body.mimeType : 'audio/webm';
-      const languageHint = typeof req.body?.languageHint === 'string' ? req.body.languageHint : 'auto';
+      const rawMime = typeof req.body?.mimeType === 'string' ? req.body.mimeType : 'audio/webm';
+      const baseMime = rawMime.split(';')[0].trim().toLowerCase();
+      const mimeType = ALLOWED_AUDIO_MIMES.has(baseMime) ? baseMime : 'audio/webm';
+      const languageHint = sanitizeLanguageCode(req.body?.languageHint);
 
-      if (!audioBase64) {
-        res.status(400).json({ error: 'Audio data is required.' });
+      if (!audioBase64 || audioBase64.length > 10_000_000) {
+        res.status(400).json({ error: 'Valid audio data is required (max 10MB).' });
         return;
       }
 
@@ -632,7 +1349,11 @@ async function startServer() {
   if (process.env.NODE_ENV === 'production') {
     const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
+    app.get('*', (req, res) => {
+      if (req.path.startsWith('/api/')) {
+        res.status(404).json({ error: 'API route not found.' });
+        return;
+      }
       res.sendFile(path.join(distPath, 'index.html'));
     });
   } else {
@@ -646,17 +1367,34 @@ async function startServer() {
   const server = http.createServer(app);
 
   // --- Real-Time Gemini Live API WebSocket Bridge (/ws/live) ---
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 });
 
   server.on('upgrade', (request, socket, head) => {
     const pathname = new URL(request.url ?? '/', `http://${request.headers.host}`).pathname;
-    if (pathname === '/ws/live') {
-      wss.handleUpgrade(request, socket, head, (ws) => {
-        wss.emit('connection', ws, request);
-      });
-    } else {
+    if (pathname !== '/ws/live') {
       socket.destroy();
+      return;
     }
+    const originHeader = request.headers.origin;
+    if (originHeader) {
+      try {
+        const originHost = new URL(originHeader).host;
+        const reqHost = request.headers.host;
+        const appHost = process.env.APP_URL ? new URL(process.env.APP_URL).host : null;
+        if (originHost !== reqHost && (!appHost || originHost !== appHost)) {
+          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+      } catch {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+    }
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      wss.emit('connection', ws, request);
+    });
   });
 
   wss.on('connection', async (clientWs, req) => {
@@ -667,10 +1405,10 @@ async function startServer() {
     }
 
     const reqUrl = new URL(req.url ?? '/ws/live', `http://${req.headers.host}`);
-    const voicePresetId = (reqUrl.searchParams.get('voice') || 'child_boy') as VoicePresetId;
-    const dialectCode = (reqUrl.searchParams.get('dialect') || 'auto') as DialectCode;
-    const tone = (reqUrl.searchParams.get('tone') || 'playful') as SpeechTone;
-    const lang = reqUrl.searchParams.get('lang') || 'auto';
+    const voicePresetId = sanitizeVoicePreset(reqUrl.searchParams.get('voice'));
+    const dialectCode = sanitizeDialect(reqUrl.searchParams.get('dialect'));
+    const tone = sanitizeSpeechTone(reqUrl.searchParams.get('tone'));
+    const lang = sanitizeLanguageCode(reqUrl.searchParams.get('lang'));
 
     const preset = getVoicePreset(voicePresetId);
     const dialect = getDialectDefinition(dialectCode);
@@ -786,6 +1524,15 @@ async function startServer() {
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Robo Baby AI server listening on http://0.0.0.0:${PORT}`);
   });
+
+  const gracefulShutdown = () => {
+    server.close(async () => {
+      await closePool();
+      process.exit(0);
+    });
+  };
+  process.once('SIGTERM', gracefulShutdown);
+  process.once('SIGINT', gracefulShutdown);
 }
 
 startServer().catch((err) => {

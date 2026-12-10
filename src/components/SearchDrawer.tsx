@@ -15,6 +15,15 @@ interface SearchDrawerProps {
   onReadAloud: (text: string) => void;
 }
 
+function isSafeHttpUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
 const QUICK_TOPICS = [
   'أحدث أخبار الذكاء الاصطناعي اليوم',
   'سعر الذهب والدولار اليوم',
@@ -124,19 +133,21 @@ export const SearchDrawer: React.FC<SearchDrawerProps> = ({
                 </p>
               ) : (
                 <ul className="space-y-1.5">
-                  {lastResult.sources.map((src) => (
-                    <li key={src.uri}>
-                      <a
-                        href={src.uri}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/60 px-3 py-2 text-xs text-cyan-300 hover:border-cyan-500/40 hover:text-cyan-200 transition-colors"
-                      >
-                        <span className="truncate">{src.title}</span>
-                        <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                      </a>
-                    </li>
-                  ))}
+                  {lastResult.sources
+                    .filter((src) => isSafeHttpUrl(src.uri))
+                    .map((src) => (
+                      <li key={src.uri}>
+                        <a
+                          href={src.uri}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/60 px-3 py-2 text-xs text-cyan-300 hover:border-cyan-500/40 hover:text-cyan-200 transition-colors"
+                        >
+                          <span className="truncate">{src.title}</span>
+                          <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                        </a>
+                      </li>
+                    ))}
                 </ul>
               )}
             </div>
