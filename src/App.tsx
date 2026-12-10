@@ -1,0 +1,1180 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  ChevronDown,
+  ChevronUp,
+  Database,
+  ExternalLink,
+  Globe,
+  History,
+  Keyboard,
+  Loader2,
+  LogIn,
+  MessageSquare,
+  Mic,
+  MicOff,
+  Palette,
+  Radio,
+  Search,
+  Send,
+  Sparkles,
+  Square,
+  Volume2,
+} from 'lucide-react';
+import { onAuthStateChanged } from 'firebase/auth';
+import {
+  auth,
+  authFetch,
+  getOptionalIdToken,
+  logOut,
+  signInWithGoogle,
+} from './lib/firebase.ts';
+import {
+  DEFAULT_PREFERENCES,
+  type ChatMessageItem,
+  type ConversationSummary,
+  type RobotAnimationState,
+  type RobotAppearance,
+  type SearchSource,
+  type UserMemoryItem,
+  type UserPreferences,
+  type VoicePresetId,
+} from './shared/types.ts';
+import {
+  RoboBabyViewport,
+  type RoboBabyViewportHandle,
+} from './three/RoboBabyViewport.tsx';
+import { parseUtteranceIntent } from './utils/commandParser.ts';
+import { getDialectDefinition, getVoicePreset } from './utils/voiceCatalog.ts';
+import { RobotAudioEngine } from './utils/audioEngine.ts';
+import { LiveVoiceClient } from './utils/liveVoiceClient.ts';
+import { VoiceDialectDrawer } from './components/VoiceDialectDrawer.tsx';
+import { CharacterDrawer } from './components/CharacterDrawer.tsx';
+import { HistoryMemoryDrawer } from './components/HistoryMemoryDrawer.tsx';
+import { SearchDrawer } from './components/SearchDrawer.tsx';
+import { PWAInstallButton } from './components/PWAInstallButton.tsx';
+import { OfflineIndicator } from './components/OfflineIndicator.tsx';
+import { useOnlineStatus } from './hooks/useOnlineStatus.ts';
+
+const LOCAL_PREFS_KEY = 'robo_baby_prefs_v1';
+const LOCAL_CONVS_KEY = 'robo_baby_convs_v1';
+
+const MOTION_BUTTONS: Array<{ id: RobotAnimationState; label: string }> = [
+  { id: 'waving', label: 'لوّح' },
+  { id: 'dancing', label: 'ارقص' },
+  { id: 'walking', label: 'امشِ' },
+  { id: 'running', label: 'اركض' },
+  { id: 'sitting', label: 'اجلس' },
+  { id: 'standing', label: 'قف' },
+  { id: 'laughing', label: 'اضحك' },
+  { id: 'happy', label: 'فرح' },
+  { id: 'thinking', label: 'تفكير' },
+  { id: 'surprised', label: 'مفاجأة' },
+  { id: 'sad', label: 'حزن' },
+  { id: 'sleeping', label: 'نم' },
+];
+
+type ActiveDrawer = 'none' | 'voice' | 'character' | 'history' | 'search';
+
+export default function App() {
+  const isOnline = useOnlineStatus();
+  const viewportRef = useRef<RoboBabyViewportHandle | null>(null);
+  const mouthLevelRef = useRef<number>(0);
+
+  // Preferences (loaded from localStorage immediately, synced with PostgreSQL on login)
+  const [preferences, setPreferences] = useState<UserPreferences>(() => {
+    try {
+      const saved = localStorage.getItem(LOCAL_PREFS_KEY);
+      if (saved) return { ...DEFAULT_PREFERENCES, ...JSON.parse(saved) };
+    } catch {
+      // Ignore storage error
+    }
+    return DEFAULT_PREFERENCES;
+  });
+
+  const [user, setUser] = useState<{
+    uid: string;
+    email: string;
+    displayName: string | null;
+  } | null>(null);
+
+  const [conversations, setConversations] = useState<ConversationSummary[]>(() => {
+    try {
+      const saved = localStorage.getItem(LOCAL_CONVS_KEY);
+      if (saved) return JSON.parse(saved);
+    } catch {
+      // Ignore
+    }
+    return [];
+  });
+  const [memories, setMemories] = useState<UserMemoryItem[]>([]);
+  const [activeConversationId, setActiveConversationId] = useState<number | null>(null);
+  const [messages, setMessages] = useState<ChatMessageItem[]>([]);
+
+  // Robot & Interaction States
+  const [animationState, setAnimationState] = useState<RobotAnimationState>('idle');
+  const [comeCloserCount, setComeCloserCount] = useState(0);
+  const [isListening, setIsListening] = useState(false);
+  const [isThinking, setIsThinking] = useState(false);
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [continuousMode, setContinuousMode] = useState(false);
+  const [liveConnected, setLiveConnected] = useState(false);
+
+  // UI Layout Controls
+  const [activeDrawer, setActiveDrawer] = useState<ActiveDrawer>('none');
+  const [showMotionBar, setShowMotionBar] = useState(false);
+  const [showTextBar, setShowTextBar] = useState(true);
+  const [dockCollapsed, setDockCollapsed] = useState(false);
+  const [transcriptOpen, setTranscriptOpen] = useState(true);
+  const [textInput, setTextInput] = useState('');
+  const [searchEnabled, setSearchEnabled] = useState(false);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [lastSearchResult, setLastSearchResult] = useState<{
+    query: string;
+    summary: string;
+    sources: SearchSource[];
+  } | null>(null);
+
+  // Refs for audio & speech recognition
+  const audioEngineRef = useRef<RobotAudioEngine | null>(null);
+  const liveClientRef = useRef<LiveVoiceClient | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
+  const recognitionRef = useRef<unknown>(null);
+  const prefsRef = useRef(preferences);
+  prefsRef.current = preferences;
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+  const activeConvIdRef = useRef(activeConversationId);
+  activeConvIdRef.current = activeConversationId;
+
+  // Initialize AudioEngine once
+  useEffect(() => {
+    const engine = new RobotAudioEngine(mouthLevelRef, (speaking) => {
+      setIsSpeaking(speaking);
+      if (speaking) {
+        setAnimationState((prev) =>
+          prev === 'idle' || prev === 'listening' || prev === 'thinking' ? 'talking' : prev,
+        );
+      } else {
+        setAnimationState((prev) => (prev === 'talking' ? 'idle' : prev));
+      }
+    });
+    audioEngineRef.current = engine;
+    liveClientRef.current = new LiveVoiceClient(engine);
+
+    return () => {
+      liveClientRef.current?.disconnect();
+      engine.stop();
+    };
+  }, []);
+
+  // Save preferences locally whenever updated
+  useEffect(() => {
+    try {
+      localStorage.setItem(LOCAL_PREFS_KEY, JSON.stringify(preferences));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [preferences]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(LOCAL_CONVS_KEY, JSON.stringify(conversations.slice(0, 20)));
+    } catch {
+      // Ignore
+    }
+  }, [conversations]);
+
+  // Firebase Auth listener -> hydrate PostgreSQL user profile, preferences, conversations, memories
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (fbUser) => {
+      if (!fbUser) {
+        setUser(null);
+        return;
+      }
+      setUser({
+        uid: fbUser.uid,
+        email: fbUser.email ?? '',
+        displayName: fbUser.displayName,
+      });
+      try {
+        const res = await authFetch('/api/me');
+        if (res.ok) {
+          const data = await res.json();
+          if (data.preferences) {
+            setPreferences((prev) => ({ ...prev, ...data.preferences }));
+          }
+          if (Array.isArray(data.conversations)) {
+            setConversations(data.conversations);
+          }
+          if (Array.isArray(data.memories)) {
+            setMemories(data.memories);
+          }
+        }
+      } catch (err) {
+        console.error('Failed to sync PostgreSQL user profile:', err);
+      }
+    });
+    return () => unsub();
+  }, []);
+
+  const updatePreferences = useCallback(async (patch: Partial<UserPreferences>) => {
+    setPreferences((prev) => ({ ...prev, ...patch }));
+    const token = await getOptionalIdToken();
+    if (token) {
+      try {
+        await fetch('/api/preferences', {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify(patch),
+        });
+      } catch (err) {
+        console.error('Failed to persist preference update:', err);
+      }
+    }
+  }, []);
+
+  const speakText = useCallback(
+    async (text: string, overridePreset?: VoicePresetId) => {
+      if (!text.trim() || !audioEngineRef.current) return;
+      const p = prefsRef.current;
+      const presetId = overridePreset ?? p.voicePreset;
+      const dialectDef = getDialectDefinition(p.dialectCode);
+
+      if (!navigator.onLine) {
+        await audioEngineRef.current.speakBrowserFallback(
+          text,
+          dialectDef.speechRecognitionLang,
+          p.speechRate,
+          p.speechPitch,
+        );
+        return;
+      }
+
+      try {
+        const res = await fetch('/api/tts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text,
+            voicePreset: presetId,
+            speechTone: p.speechTone,
+            speechRate: p.speechRate,
+            speechPitch: p.speechPitch,
+          }),
+        });
+        if (!res.ok) throw new Error('TTS HTTP error');
+        const data = (await res.json()) as { audioBase64?: string };
+        if (data.audioBase64) {
+          await audioEngineRef.current.playWavBase64(data.audioBase64, {
+            rate: p.speechRate,
+            pitch: p.speechPitch,
+          });
+        }
+      } catch {
+        // Fallback to native speech synthesis if TTS endpoint temporarily fails
+        await audioEngineRef.current.speakBrowserFallback(
+          text,
+          dialectDef.speechRecognitionLang,
+          p.speechRate,
+          p.speechPitch,
+        );
+      }
+    },
+    [],
+  );
+
+  const stopSpeaking = useCallback(() => {
+    audioEngineRef.current?.stop();
+    setIsSpeaking(false);
+  }, []);
+
+  const appendMessage = useCallback((msg: Omit<ChatMessageItem, 'id' | 'createdAt'>) => {
+    const item: ChatMessageItem = {
+      ...msg,
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      createdAt: new Date().toISOString(),
+    };
+    setMessages((prev) => [...prev, item]);
+    setTranscriptOpen(true);
+    return item;
+  }, []);
+
+  // Main Utterance Handler (Motion Commands + Dialect Switch + AI Chat + Web Search)
+  const handleSendUtterance = useCallback(
+    async (rawText: string, forceSearch = false) => {
+      const text = rawText.trim();
+      if (!text) return;
+      setErrorBanner(null);
+
+      // Interrupt any active speech immediately when user speaks/sends
+      stopSpeaking();
+
+      const intent = parseUtteranceIntent(text);
+      appendMessage({ role: 'user', content: text });
+
+      if (intent.type === 'motion_command' && intent.animation) {
+        setAnimationState(intent.animation);
+        if (intent.comeCloser) {
+          setComeCloserCount((c) => c + 1);
+        }
+        const ack = intent.acknowledgmentAr || 'حاضر!';
+        appendMessage({
+          role: 'assistant',
+          content: ack,
+          animation: intent.animation,
+        });
+        void speakText(ack);
+        return;
+      }
+
+      if (intent.type === 'dialect_command' && intent.dialectSwitch) {
+        await updatePreferences({ dialectCode: intent.dialectSwitch });
+        setAnimationState('happy');
+        const ack = intent.acknowledgmentAr || 'تم تغيير اللهجة!';
+        appendMessage({
+          role: 'assistant',
+          content: ack,
+          animation: 'happy',
+          dialectUsed: intent.dialectSwitch,
+        });
+        void speakText(ack);
+        return;
+      }
+
+      if (!navigator.onLine) {
+        const offlineMsg =
+          'عذراً، أحتاج إلى اتصال بالإنترنت للتفكير والبحث والإجابة. يمكنك الآن تجربة الأوامر الحركية أو تصفح السجل المحفوظ!';
+        setAnimationState('sad');
+        appendMessage({ role: 'assistant', content: offlineMsg, animation: 'sad' });
+        return;
+      }
+
+      setIsThinking(true);
+      setAnimationState('thinking');
+
+      try {
+        const token = await getOptionalIdToken();
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (token) headers.Authorization = `Bearer ${token}`;
+
+        const res = await fetch('/api/chat', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            message: text,
+            history: messagesRef.current.slice(-10).map((m) => ({
+              role: m.role,
+              content: m.content,
+            })),
+            conversationId: activeConvIdRef.current,
+            languageCode: prefsRef.current.languageCode,
+            dialectCode: prefsRef.current.dialectCode,
+            speechTone: prefsRef.current.speechTone,
+            useSearch: forceSearch || searchEnabled,
+          }),
+        });
+
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || 'تعذر الاتصال بالمساعد الذكي.');
+        }
+
+        const nextAnim = (data.animation as RobotAnimationState) || 'talking';
+        setAnimationState(nextAnim);
+
+        if (data.conversationId) {
+          setActiveConversationId(data.conversationId);
+        }
+
+        const sources = Array.isArray(data.sources) ? (data.sources as SearchSource[]) : [];
+        if (forceSearch) {
+          setLastSearchResult({
+            query: text,
+            summary: data.reply,
+            sources,
+          });
+        }
+
+        appendMessage({
+          role: 'assistant',
+          content: data.reply,
+          animation: nextAnim,
+          sources: sources.length > 0 ? sources : undefined,
+        });
+
+        // Refresh saved history/memories in background if signed in
+        if (token && prefsRef.current.saveConversations) {
+          void (async () => {
+            try {
+              const [cRes, mRes] = await Promise.all([
+                fetch('/api/conversations', { headers: { Authorization: `Bearer ${token}` } }),
+                fetch('/api/memories', { headers: { Authorization: `Bearer ${token}` } }),
+              ]);
+              if (cRes.ok) {
+                const cd = await cRes.json();
+                setConversations(cd.conversations ?? []);
+              }
+              if (mRes.ok) {
+                const md = await mRes.json();
+                setMemories(md.memories ?? []);
+              }
+            } catch {
+              // Non-fatal
+            }
+          })();
+        }
+
+        void speakText(data.reply);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'حدث خطأ غير متوقع.';
+        setErrorBanner(msg);
+        setAnimationState('sad');
+      } finally {
+        setIsThinking(false);
+      }
+    },
+    [appendMessage, searchEnabled, speakText, stopSpeaking, updatePreferences],
+  );
+
+  // Stop any voice capture
+  const stopListening = useCallback(() => {
+    setIsListening(false);
+    setLiveConnected(false);
+    liveClientRef.current?.disconnect();
+
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop();
+    }
+    const rec = recognitionRef.current as { stop?: () => void } | null;
+    if (rec?.stop) {
+      try {
+        rec.stop();
+      } catch {
+        // Ignore
+      }
+      recognitionRef.current = null;
+    }
+    setAnimationState((prev) => (prev === 'listening' ? 'idle' : prev));
+  }, []);
+
+  // Start Mic (Continuous Live API OR Turn-by-turn Speech Recognition / Gemini Transcribe)
+  const toggleMicrophone = useCallback(async () => {
+    if (isListening || liveConnected) {
+      stopListening();
+      return;
+    }
+
+    setErrorBanner(null);
+    stopSpeaking();
+
+    if (!navigator.onLine) {
+      setErrorBanner('المحادثة الصوتية الذكية تتطلب اتصالاً بالإنترنت.');
+      return;
+    }
+
+    // Mode A: Continuous Real-Time Gemini Live API Session
+    if (continuousMode && liveClientRef.current) {
+      try {
+        setIsListening(true);
+        setAnimationState('listening');
+        let liveUserBuffer = '';
+        let liveBotBuffer = '';
+
+        await liveClientRef.current.connect(
+          {
+            voicePreset: preferences.voicePreset,
+            dialectCode: preferences.dialectCode,
+            speechTone: preferences.speechTone,
+            languageCode: preferences.languageCode,
+            speechRate: preferences.speechRate,
+          },
+          {
+            onReady: () => {
+              setLiveConnected(true);
+            },
+            onInputTranscript: (chunk) => {
+              liveUserBuffer += chunk;
+              const intent = parseUtteranceIntent(liveUserBuffer);
+              if (intent.type === 'motion_command' && intent.animation) {
+                setAnimationState(intent.animation);
+                if (intent.comeCloser) setComeCloserCount((c) => c + 1);
+              }
+            },
+            onOutputTranscript: (chunk) => {
+              liveBotBuffer += chunk;
+            },
+            onInterrupted: () => {
+              setAnimationState('listening');
+              liveBotBuffer = '';
+            },
+            onTurnComplete: () => {
+              if (liveUserBuffer.trim()) {
+                appendMessage({ role: 'user', content: liveUserBuffer.trim() });
+                liveUserBuffer = '';
+              }
+              if (liveBotBuffer.trim()) {
+                appendMessage({
+                  role: 'assistant',
+                  content: liveBotBuffer.trim(),
+                  animation: 'talking',
+                });
+                liveBotBuffer = '';
+              }
+            },
+            onError: (err) => {
+              setErrorBanner(err);
+              stopListening();
+            },
+            onClose: () => {
+              setLiveConnected(false);
+              setIsListening(false);
+            },
+          },
+        );
+      } catch {
+        setErrorBanner('تعذر الوصول إلى الميكروفون. يرجى منح صلاحية الميكروفون من المتصفح.');
+        stopListening();
+      }
+      return;
+    }
+
+    // Mode B: Turn-by-turn Voice (Web Speech API if available, or MediaRecorder -> Gemini 3.5 Transcribe)
+    const SpeechRec =
+      (window as unknown as { SpeechRecognition?: new () => unknown }).SpeechRecognition ||
+      (window as unknown as { webkitSpeechRecognition?: new () => unknown }).webkitSpeechRecognition;
+
+    if (SpeechRec) {
+      try {
+        const recognition = new SpeechRec() as {
+          lang: string;
+          interimResults: boolean;
+          continuous: boolean;
+          onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
+          onerror: (e: { error: string }) => void;
+          onend: () => void;
+          start: () => void;
+        };
+        const dialect = getDialectDefinition(preferences.dialectCode);
+        recognition.lang = dialect.speechRecognitionLang;
+        recognition.interimResults = false;
+        recognition.continuous = false;
+        recognitionRef.current = recognition;
+
+        setIsListening(true);
+        setAnimationState('listening');
+
+        recognition.onresult = (event) => {
+          const transcript = event.results?.[0]?.[0]?.transcript ?? '';
+          if (transcript.trim()) {
+            void handleSendUtterance(transcript.trim());
+          }
+        };
+        recognition.onerror = (ev) => {
+          if (ev.error !== 'aborted') {
+            setErrorBanner('تعذر التقاط الصوت، تأكد من صلاحية الميكروفون أو جرب الكتابة.');
+          }
+          setIsListening(false);
+        };
+        recognition.onend = () => {
+          setIsListening(false);
+          setAnimationState((prev) => (prev === 'listening' ? 'idle' : prev));
+        };
+        recognition.start();
+        return;
+      } catch {
+        // Fall through to MediaRecorder + Gemini Transcribe
+      }
+    }
+
+    // Fallback: Record audio and transcribe via /api/transcribe
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recorder = new MediaRecorder(stream);
+      recordedChunksRef.current = [];
+      mediaRecorderRef.current = recorder;
+      setIsListening(true);
+      setAnimationState('listening');
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) recordedChunksRef.current.push(ev.data);
+      };
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        const blob = new Blob(recordedChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
+        if (blob.size < 400) return;
+
+        setIsThinking(true);
+        try {
+          const buf = await blob.arrayBuffer();
+          const bytes = new Uint8Array(buf);
+          let binary = '';
+          for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+          const base64 = btoa(binary);
+
+          const res = await fetch('/api/transcribe', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              audioBase64: base64,
+              mimeType: blob.type || 'audio/webm',
+              languageHint: preferences.languageCode,
+            }),
+          });
+          const data = await res.json();
+          if (data.transcript) {
+            await handleSendUtterance(data.transcript);
+          }
+        } catch {
+          setErrorBanner('تعذر تحويل الصوت إلى نص.');
+        } finally {
+          setIsThinking(false);
+        }
+      };
+
+      recorder.start();
+    } catch {
+      setErrorBanner('يرجى السماح بالوصول إلى الميكروفون للتحدث.');
+      setIsListening(false);
+    }
+  }, [
+    appendMessage,
+    continuousMode,
+    handleSendUtterance,
+    isListening,
+    liveConnected,
+    preferences.dialectCode,
+    preferences.languageCode,
+    preferences.speechRate,
+    preferences.speechTone,
+    preferences.voicePreset,
+    stopListening,
+    stopSpeaking,
+  ]);
+
+  const handleTextSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!textInput.trim()) return;
+    const val = textInput.trim();
+    setTextInput('');
+    void handleSendUtterance(val, searchEnabled);
+  };
+
+  const handleExportGLB = async () => {
+    const buf = await viewportRef.current?.exportGLB();
+    if (!buf) return;
+    const blob = new Blob([buf], { type: 'model/gltf-binary' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'robo-baby-ai.glb';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handlePreviewVoice = (presetId: VoicePresetId) => {
+    const preset = getVoicePreset(presetId);
+    setAnimationState('waving');
+    void speakText(
+      `مرحباً! أنا روبو بيبي، وهذا هو ${preset.labelAr}. يسعدني التحدث معك!`,
+      presetId,
+    );
+  };
+
+  const statusLabel = isListening
+    ? liveConnected
+      ? 'محادثة مباشرة'
+      : 'يستمع...'
+    : isThinking
+      ? 'يفكر...'
+      : isSpeaking
+        ? 'يتحدث'
+        : animationState === 'sleeping'
+          ? 'نائم'
+          : 'جاهز';
+
+  return (
+    <main
+      data-robot-state={statusLabel}
+      data-animation={animationState}
+      className="relative w-full h-full overflow-hidden bg-[#070b14] text-slate-100 select-none"
+    >
+      {/* 3D Baby Robot Viewport (100% Unobstructed Center) */}
+      <div className="absolute inset-0 z-0">
+        <RoboBabyViewport
+          ref={viewportRef}
+          animationState={animationState}
+          appearance={preferences.robotAppearance}
+          mouthLevelRef={mouthLevelRef}
+          comeCloserCount={comeCloserCount}
+          isListening={isListening}
+          isThinking={isThinking}
+          isSpeaking={isSpeaking}
+        />
+      </div>
+
+      {/* Offline Connectivity Banner */}
+      <OfflineIndicator />
+
+      {/* Top Navigation Bar (Strict 3-Zone Contract) */}
+      <header className="relative z-20 flex items-center justify-between gap-6 border-b border-slate-800/70 bg-[#070b14]/88 px-4 sm:px-6 py-3">
+        {/* Zone 1: Brand Title */}
+        <div className="flex items-center gap-3 shrink-0">
+          <span className="font-display text-lg font-bold tracking-tight text-white whitespace-nowrap">
+            Robo Baby AI
+          </span>
+          <span className="hidden sm:inline text-xs text-slate-400">· {statusLabel}</span>
+        </div>
+
+        {/* Zone 2: Primary Feature Controls */}
+        <nav className="flex items-center gap-2 sm:gap-4 overflow-x-auto text-xs font-medium text-slate-300">
+          <button
+            type="button"
+            onClick={() => setShowMotionBar((v) => !v)}
+            className={`px-2.5 py-1.5 rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+              showMotionBar ? 'bg-cyan-500/20 text-cyan-200' : 'hover:text-white'
+            }`}
+          >
+            الحركات
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveDrawer((d) => (d === 'voice' ? 'none' : 'voice'))}
+            className={`px-2.5 py-1.5 rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+              activeDrawer === 'voice' ? 'bg-cyan-500/20 text-cyan-200' : 'hover:text-white'
+            }`}
+          >
+            الصوت واللهجة
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveDrawer((d) => (d === 'search' ? 'none' : 'search'))}
+            className={`px-2.5 py-1.5 rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+              activeDrawer === 'search' ? 'bg-cyan-500/20 text-cyan-200' : 'hover:text-white'
+            }`}
+          >
+            البحث
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveDrawer((d) => (d === 'character' ? 'none' : 'character'))}
+            className={`px-2.5 py-1.5 rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+              activeDrawer === 'character' ? 'bg-cyan-500/20 text-cyan-200' : 'hover:text-white'
+            }`}
+          >
+            الشخصية
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveDrawer((d) => (d === 'history' ? 'none' : 'history'))}
+            className={`px-2.5 py-1.5 rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+              activeDrawer === 'history' ? 'bg-cyan-500/20 text-cyan-200' : 'hover:text-white'
+            }`}
+          >
+            السجل والذاكرة
+          </button>
+        </nav>
+
+        {/* Zone 3: Primary Action (PWA Install + Account) */}
+        <div className="flex items-center gap-2 shrink-0">
+          <PWAInstallButton />
+          {user ? (
+            <button
+              type="button"
+              onClick={() => setActiveDrawer('history')}
+              className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 whitespace-nowrap shrink-0"
+            >
+              <Database className="w-3.5 h-3.5 text-cyan-400" />
+              <span className="max-w-[110px] truncate">{user.displayName || user.email}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void signInWithGoogle()}
+              className="flex items-center gap-1.5 rounded-lg bg-cyan-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-cyan-400 transition-colors whitespace-nowrap shrink-0"
+            >
+              <LogIn className="w-3.5 h-3.5" />
+              <span>دخول</span>
+            </button>
+          )}
+        </div>
+      </header>
+
+      {/* Error Toast */}
+      {errorBanner && (
+        <div
+          role="alert"
+          className="fixed top-16 right-4 z-30 max-w-sm rounded-xl border border-rose-500/40 bg-rose-950/95 px-4 py-2.5 text-xs text-rose-100 shadow-lg flex items-center justify-between gap-3"
+        >
+          <span>{errorBanner}</span>
+          <button
+            type="button"
+            onClick={() => setErrorBanner(null)}
+            className="text-rose-300 hover:text-white font-bold"
+          >
+            ×
+          </button>
+        </div>
+      )}
+
+      {/* Compact Conversation Transcript Panel (Docked cleanly to corner so center 3D robot & dock stay clear) */}
+      {messages.length > 0 && (
+        <section
+          aria-label="نص المحادثة"
+          className={`fixed right-4 z-20 w-[calc(100vw-2rem)] sm:w-88 rounded-2xl border border-slate-800 bg-[#0b1120] shadow-xl overflow-hidden transition-all ${
+            showMotionBar ? 'bottom-40 sm:bottom-36' : 'bottom-28 sm:bottom-24'
+          }`}
+        >
+          <div className="flex items-center justify-between border-b border-slate-800/80 px-3.5 py-2">
+            <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
+              <MessageSquare className="w-3.5 h-3.5 text-cyan-400" />
+              <span>نص المحادثة</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setMessages([]);
+                  setActiveConversationId(null);
+                }}
+                className="text-[11px] text-slate-400 hover:text-white"
+              >
+                جلسة جديدة
+              </button>
+              <button
+                type="button"
+                onClick={() => setTranscriptOpen((o) => !o)}
+                aria-label={transcriptOpen ? 'طي المحادثة' : 'فتح المحادثة'}
+                className="p-1 text-slate-400 hover:text-white"
+              >
+                {transcriptOpen ? <ChevronDown className="w-4 h-4" /> : <ChevronUp className="w-4 h-4" />}
+              </button>
+            </div>
+          </div>
+
+          {transcriptOpen && (
+            <div className="max-h-52 overflow-y-auto p-3 space-y-2.5 text-xs select-text">
+              {messages.slice(-10).map((m) => (
+                <div
+                  key={m.id}
+                  className={`flex flex-col gap-1 ${
+                    m.role === 'user' ? 'items-start' : 'items-end'
+                  }`}
+                >
+                  <div
+                    className={`max-w-[92%] rounded-xl px-3 py-2 leading-relaxed ${
+                      m.role === 'user'
+                        ? 'bg-slate-800 text-slate-100'
+                        : 'bg-cyan-500/15 border border-cyan-500/25 text-cyan-50'
+                    }`}
+                  >
+                    <p className="whitespace-pre-wrap">{m.content}</p>
+                    {m.role === 'assistant' && (
+                      <div className="mt-1.5 flex items-center justify-between gap-2 border-t border-cyan-500/15 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => void speakText(m.content)}
+                          className="flex items-center gap-1 text-[11px] text-cyan-300 hover:text-cyan-200"
+                        >
+                          <Volume2 className="w-3 h-3" />
+                          <span>استماع</span>
+                        </button>
+                        {m.animation && (
+                          <span className="text-[10px] text-slate-400">{m.animation}</span>
+                        )}
+                      </div>
+                    )}
+                    {m.sources && m.sources.length > 0 && (
+                      <div className="mt-2 space-y-1 border-t border-cyan-500/20 pt-1.5">
+                        <span className="text-[10px] font-semibold text-cyan-300">المصادر:</span>
+                        {m.sources.slice(0, 3).map((src) => (
+                          <a
+                            key={src.uri}
+                            href={src.uri}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="flex items-center gap-1 text-[11px] text-cyan-300 hover:underline truncate"
+                          >
+                            <ExternalLink className="w-2.5 h-2.5 shrink-0" />
+                            <span className="truncate">{src.title}</span>
+                          </a>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Collapsible Unified Bottom Control Dock */}
+      <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-30 w-[min(940px,94vw)] flex flex-col items-center gap-2">
+        {/* Dock Collapse Toggle */}
+        <button
+          type="button"
+          onClick={() => setDockCollapsed((c) => !c)}
+          className="flex items-center gap-1.5 rounded-t-lg border border-b-0 border-slate-800 bg-[#0b1120]/95 px-3 py-1 text-[11px] text-slate-300 hover:text-white transition-colors"
+        >
+          {dockCollapsed ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+          <span>{dockCollapsed ? 'إظهار لوحة التحكم' : 'إخفاء اللوحة'}</span>
+        </button>
+
+        {!dockCollapsed && (
+          <div className="w-full rounded-2xl border border-slate-800 bg-[#0b1120]/95 p-3 shadow-2xl space-y-2.5">
+            {/* Quick Motion Commands Bar */}
+            {showMotionBar && (
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-1 border-b border-slate-800/80">
+                {MOTION_BUTTONS.map((btn) => {
+                  const active = animationState === btn.id;
+                  return (
+                    <button
+                      key={btn.id}
+                      type="button"
+                      onClick={() => setAnimationState(btn.id)}
+                      className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                        active
+                          ? 'border-cyan-400 bg-cyan-500/20 text-cyan-100'
+                          : 'border-slate-800 bg-slate-900 text-slate-300 hover:border-slate-700 hover:text-white'
+                      }`}
+                    >
+                      {btn.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Main Voice + Text Control Row */}
+            <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+              {/* Microphone Primary Action */}
+              <button
+                type="button"
+                onClick={() => void toggleMicrophone()}
+                aria-label={isListening ? 'إيقاف الميكروفون' : 'تحدث بالصوت'}
+                className={`flex items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
+                  isListening
+                    ? 'bg-rose-500 text-white hover:bg-rose-400'
+                    : 'bg-cyan-500 text-slate-950 hover:bg-cyan-400'
+                }`}
+              >
+                {isListening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+                <span>{isListening ? 'إيقاف المايك' : 'تحدث'}</span>
+              </button>
+
+              {/* Continuous Live Mode Toggle */}
+              <button
+                type="button"
+                onClick={() => setContinuousMode((c) => !c)}
+                aria-pressed={continuousMode}
+                title="تفعيل وضع المحادثة الصوتية المستمرة"
+                className={`flex items-center gap-1.5 rounded-xl border px-3 py-2.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                  continuousMode
+                    ? 'border-emerald-400 bg-emerald-500/15 text-emerald-200'
+                    : 'border-slate-800 bg-slate-900 text-slate-300 hover:text-white'
+                }`}
+              >
+                <Radio className="w-3.5 h-3.5" />
+                <span>مستمر</span>
+              </button>
+
+              {/* Interrupt Speaking Button */}
+              {isSpeaking && (
+                <button
+                  type="button"
+                  onClick={stopSpeaking}
+                  aria-label="مقاطعة الروبوت"
+                  className="flex items-center gap-1.5 rounded-xl border border-amber-500/50 bg-amber-500/15 px-3 py-2.5 text-xs font-semibold text-amber-200 hover:bg-amber-500/25 whitespace-nowrap shrink-0"
+                >
+                  <Square className="w-3.5 h-3.5 fill-current" />
+                  <span>مقاطعة</span>
+                </button>
+              )}
+
+              {/* Text Input Form */}
+              {showTextBar ? (
+                <form onSubmit={handleTextSubmit} className="flex-1 flex items-center gap-2 min-w-[200px]">
+                  <input
+                    type="text"
+                    value={textInput}
+                    onChange={(e) => setTextInput(e.target.value)}
+                    placeholder="اكتب سؤالاً أو أمراً (مثال: ارقص، امشِ، ابحث عن أخبار التقنية)..."
+                    className="flex-1 rounded-xl border border-slate-700 bg-slate-900 px-3.5 py-2.5 text-xs sm:text-sm text-white placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setSearchEnabled((s) => !s)}
+                    aria-pressed={searchEnabled}
+                    aria-label="تفعيل البحث على الإنترنت"
+                    title="بحث مباشر على الإنترنت"
+                    className={`rounded-xl border p-2.5 transition-colors shrink-0 ${
+                      searchEnabled
+                        ? 'border-cyan-400 bg-cyan-500/20 text-cyan-200'
+                        : 'border-slate-800 bg-slate-900 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <Globe className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isThinking || !textInput.trim()}
+                    aria-label="إرسال الرسالة"
+                    className="flex items-center justify-center rounded-xl bg-slate-100 px-3.5 py-2.5 text-slate-950 font-bold hover:bg-white disabled:opacity-40 transition-colors shrink-0"
+                  >
+                    {isThinking ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Send className="w-4 h-4" />
+                    )}
+                  </button>
+                </form>
+              ) : (
+                <div className="flex-1" />
+              )}
+
+              {/* Utility Icon Buttons */}
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setShowTextBar((t) => !t)}
+                  aria-label="إظهار أو إخفاء الكتابة"
+                  className="rounded-xl border border-slate-800 bg-slate-900 p-2.5 text-slate-300 hover:text-white transition-colors"
+                >
+                  <Keyboard className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveDrawer((d) => (d === 'voice' ? 'none' : 'voice'))}
+                  aria-label="تغيير الصوت واللغة"
+                  className="rounded-xl border border-slate-800 bg-slate-900 p-2.5 text-slate-300 hover:text-white transition-colors"
+                >
+                  <Sparkles className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveDrawer((d) => (d === 'search' ? 'none' : 'search'))}
+                  aria-label="البحث على الإنترنت"
+                  className="rounded-xl border border-slate-800 bg-slate-900 p-2.5 text-slate-300 hover:text-white transition-colors"
+                >
+                  <Search className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveDrawer((d) => (d === 'character' ? 'none' : 'character'))}
+                  aria-label="إعدادات الشخصية"
+                  className="rounded-xl border border-slate-800 bg-slate-900 p-2.5 text-slate-300 hover:text-white transition-colors"
+                >
+                  <Palette className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveDrawer((d) => (d === 'history' ? 'none' : 'history'))}
+                  aria-label="سجل المحادثات"
+                  className="rounded-xl border border-slate-800 bg-slate-900 p-2.5 text-slate-300 hover:text-white transition-colors"
+                >
+                  <History className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Slide-out Feature Drawers */}
+      <VoiceDialectDrawer
+        open={activeDrawer === 'voice'}
+        onClose={() => setActiveDrawer('none')}
+        preferences={preferences}
+        onUpdate={(patch) => void updatePreferences(patch)}
+        onPreviewVoice={handlePreviewVoice}
+      />
+
+      <CharacterDrawer
+        open={activeDrawer === 'character'}
+        onClose={() => setActiveDrawer('none')}
+        appearance={preferences.robotAppearance}
+        onChangeAppearance={(next: RobotAppearance) =>
+          void updatePreferences({ robotAppearance: next })
+        }
+        onResetCamera={() => viewportRef.current?.resetCamera()}
+        onExportGLB={() => void handleExportGLB()}
+      />
+
+      <SearchDrawer
+        open={activeDrawer === 'search'}
+        onClose={() => setActiveDrawer('none')}
+        onSearch={(q) => handleSendUtterance(q, true)}
+        isSearching={isThinking}
+        lastResult={lastSearchResult}
+        onReadAloud={(text) => void speakText(text)}
+      />
+
+      <HistoryMemoryDrawer
+        open={activeDrawer === 'history'}
+        onClose={() => setActiveDrawer('none')}
+        user={user}
+        saveConversations={preferences.saveConversations}
+        onToggleSaveConsent={(next) => void updatePreferences({ saveConversations: next })}
+        onSignIn={() => void signInWithGoogle()}
+        onSignOut={() => void logOut()}
+        conversations={conversations}
+        memories={memories}
+        onSelectConversation={(conv) => {
+          setActiveConversationId(conv.id);
+          setMessages(conv.messages ?? []);
+          setTranscriptOpen(true);
+          setActiveDrawer('none');
+        }}
+        onDeleteConversation={(id) => {
+          setConversations((prev) => prev.filter((c) => c.id !== id));
+          if (user) {
+            void authFetch(`/api/conversations/${id}`, { method: 'DELETE' });
+          }
+        }}
+        onClearAllConversations={() => {
+          setConversations([]);
+          setMessages([]);
+          setActiveConversationId(null);
+          if (user) {
+            void authFetch('/api/conversations', { method: 'DELETE' });
+          }
+        }}
+        onAddMemory={(fact) => {
+          if (!user) {
+            setMemories((prev) => [
+              { id: Date.now(), fact, createdAt: new Date().toISOString() },
+              ...prev,
+            ]);
+            return;
+          }
+          void (async () => {
+            const res = await authFetch('/api/memories', {
+              method: 'POST',
+              body: JSON.stringify({ fact }),
+            });
+            if (res.ok) {
+              const data = await res.json();
+              if (data.memory) setMemories((prev) => [data.memory, ...prev]);
+            }
+          })();
+        }}
+        onDeleteMemory={(id) => {
+          setMemories((prev) => prev.filter((m) => m.id !== id));
+          if (user) {
+            void authFetch(`/api/memories/${id}`, { method: 'DELETE' });
+          }
+        }}
+        onClearAllMemories={() => {
+          setMemories([]);
+          if (user) {
+            void authFetch('/api/memories', { method: 'DELETE' });
+          }
+        }}
+      />
+    </main>
+  );
+}
